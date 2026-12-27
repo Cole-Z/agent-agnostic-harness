@@ -3,6 +3,10 @@ name = "agent-agnostic-harness"
 version = "0.2.0"
 edition = "2021"
 description = "Local agent runtime with A2A, stdio MCP and explicit workflows"
+readme = "README.md"
+repository = "https://github.com/Cole-Z/agent-agnostic-harness"
+keywords = ["ai-agents", "a2a", "mcp", "cli", "tui"]
+categories = ["command-line-utilities"]
 default-run = "agent-agnostic-harness"
 
 [dependencies]
