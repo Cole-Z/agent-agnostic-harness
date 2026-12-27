@@ -10,6 +10,7 @@
 [![Rust](https://img.shields.io/badge/rust-stable-orange)](https://www.rust-lang.org/)
 [![A2A](https://img.shields.io/badge/A2A-0.3%20%26%201.0-0ea5e9)](https://a2a-protocol.org/)
 [![MCP](https://img.shields.io/badge/MCP-stdio-10b981)](https://modelcontextprotocol.io/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
 
@@ -316,3 +317,9 @@ To build a native ZIP bundle with the release binary, examples, guide, and walkt
 - [Runtime & Protocol Guide](docs/guide.md) — provider details, TOML registry schema, A2A 0.3/1.0 usage, MCP approval flow, and persistence.
 - [Verification & Interoperability](docs/testing.md) — Rust test suite, Python SDK interop scripts, and live check status.
 - [Walkthrough video (25 s)](docs/demo.mp4) — silent recording of the local release-review demo.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE). Third-party crates in `Cargo.lock` and external vendor CLIs remain under their own licenses and terms.
