@@ -1,382 +1,385 @@
-use reqwest::blocking::{Client, RequestBuilder};
-use serde_json::{json, Value};
-use std::env;
-use std::error::Error;
-use std::io::{self, BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::Duration;
-use uuid::Uuid;
+mod cli;
+mod plain;
+mod shell;
+mod tui;
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+use agent_agnostic_harness::{
+    a2a::{self, Remote, Version},
+    agent::Thread,
+    config::{AgentSpec, Config, BUILTINS},
+    demo, printable,
+    runtime::Runtime,
+    store, transport,
+};
+use anyhow::{ensure, Context, Result};
+use clap::Parser;
+use cli::{A2a, Agents, Cli, Command, Sessions};
+use plain::output;
+use serde_json::json;
+use shell::{Action, Shell};
 
-fn client() -> Result<Client> {
-    Ok(Client::builder()
-        .timeout(Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?)
-}
-
-fn response(request: RequestBuilder) -> Result<Value> {
-    Ok(request.send()?.error_for_status()?.json()?)
-}
-
-fn validate_url(url: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(url)?;
-    let local = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || !(parsed.scheme() == "https" || (parsed.scheme() == "http" && local))
-    {
-        return Err("Use HTTPS or loopback HTTP, without URL credentials".into());
-    }
-    Ok(())
-}
-
-fn prompt(label: &str) -> Result<Option<String>> {
-    print!("{label}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line)? == 0 {
-        return Ok(None);
-    }
-    Ok(Some(line.trim().to_owned()))
-}
-
-fn cli_reply(provider: &str, messages: &[Value]) -> Result<String> {
-    let transcript = messages
-        .iter()
-        .map(|m| {
-            format!(
-                "{}: {}",
-                m["role"].as_str().unwrap_or(""),
-                m["content"].as_str().unwrap_or("")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let mut command = if provider == "codex" {
-        let mut c = Command::new("codex");
-        c.args([
-            "exec",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "-",
-        ]);
-        c
-    } else {
-        let mut c = Command::new("claude");
-        c.args(["-p", "--tools", ""]);
-        c
-    };
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("missing CLI stdin")?
-        .write_all(transcript.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "Provider CLI failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-fn chat_reply(
-    http: &Client,
-    provider: &str,
-    model: Option<&str>,
-    messages: &[Value],
-) -> Result<String> {
-    if provider == "echo" {
-        return Ok(messages
-            .last()
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or("")
-            .to_owned());
-    }
-    if provider == "codex" || provider == "claude" {
-        return cli_reply(provider, messages);
-    }
-    let model = model.ok_or("Supply a model for API chat")?;
-    let value = match provider {
-        "openai" => {
-            let key = env::var("OPENAI_API_KEY").map_err(|_| "Set OPENAI_API_KEY")?;
-            response(
-                http.post("https://api.openai.com/v1/chat/completions")
-                    .bearer_auth(key)
-                    .json(&json!({"model": model, "messages": messages})),
-            )?
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+    if let Err(err) = execute(cli).await {
+        if json_mode {
+            eprintln!("{}", json!({"error":format!("{err:#}")}));
+        } else {
+            eprintln!("Error: {}", printable(&format!("{err:#}")));
         }
-        "anthropic" => {
-            let key = env::var("ANTHROPIC_API_KEY").map_err(|_| "Set ANTHROPIC_API_KEY")?;
-            response(
-                http.post("https://api.anthropic.com/v1/messages")
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&json!({"model": model, "max_tokens": 1024, "messages": messages})),
-            )?
-        }
-        _ => return Err("Unknown provider".into()),
-    };
-    let text = if provider == "openai" {
-        value["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned()
-    } else {
-        value["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|b| b["type"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    if text.is_empty() {
-        return Err("Provider returned no text".into());
-    }
-    Ok(text)
-}
-
-fn chat(provider: &str, model: Option<&str>) -> Result<()> {
-    let http = client()?;
-    let mut messages = Vec::new();
-    println!("Chat: /quit exits; /clear resets history.");
-    while let Some(line) = prompt("you> ")? {
-        if line == "/quit" {
-            break;
-        }
-        if line == "/clear" {
-            messages.clear();
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        messages.push(json!({"role":"user", "content":line}));
-        match chat_reply(&http, provider, model, &messages) {
-            Ok(reply) => {
-                println!("agent> {reply}");
-                messages.push(json!({"role":"assistant", "content":reply}));
-            }
-            Err(e) => {
-                messages.pop();
-                eprintln!("Error: {e}");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn a2a_payload(message: &str, request_id: &str) -> Value {
-    json!({"jsonrpc":"2.0", "id":request_id, "method":"message/send",
-        "params":{"message":{"role":"user", "messageId":Uuid::new_v4().to_string(),
-            "parts":[{"kind":"text", "text":message}]}}})
-}
-
-fn a2a(url: &str, message: &str) -> Result<()> {
-    validate_url(url)?;
-    let id = Uuid::new_v4().to_string();
-    let result = response(client()?.post(url).json(&a2a_payload(message, &id)))?;
-    if result["id"].as_str() != Some(id.as_str()) {
-        return Err("A2A response ID mismatch".into());
-    }
-    if !result["error"].is_null() {
-        return Err(format!("A2A error: {}", result["error"]).into());
-    }
-    if result.get("result").is_none() {
-        return Err("A2A response missing result".into());
-    }
-    println!("{}", serde_json::to_string_pretty(&result["result"])?);
-    Ok(())
-}
-
-struct Mcp {
-    child: Child,
-    stdin: ChildStdin,
-    lines: Receiver<String>,
-    next_id: u64,
-}
-
-impl Mcp {
-    fn start(args: &[String]) -> Result<Self> {
-        if args.is_empty() {
-            return Err("Supply a local MCP server command".into());
-        }
-        let mut child = Command::new(&args[0])
-            .args(&args[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdin = child.stdin.take().ok_or("missing MCP stdin")?;
-        let stdout = child.stdout.take().ok_or("missing MCP stdout")?;
-        let (tx, lines) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(line) => {
-                        if tx.send(line).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Ok(Self {
-            child,
-            stdin,
-            lines,
-            next_id: 0,
-        })
-    }
-
-    fn send(&mut self, value: &Value) -> Result<()> {
-        writeln!(self.stdin, "{}", serde_json::to_string(value)?)?;
-        self.stdin.flush()?;
-        Ok(())
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
-        loop {
-            let line = self.lines.recv_timeout(Duration::from_secs(60))?;
-            let msg: Value = serde_json::from_str(&line)?;
-            if msg.get("method").is_none() && msg["id"] == id {
-                if !msg["error"].is_null() {
-                    return Err(format!("MCP error: {}", msg["error"]).into());
-                }
-                return msg
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(|| "MCP response missing result".into());
-            }
-            if msg.get("method").is_some() && msg.get("id").is_some() {
-                self.send(&json!({"jsonrpc":"2.0", "id":msg["id"],
-                    "error":{"code":-32601, "message":"Client method not supported"}}))?;
-            }
-        }
-    }
-}
-
-impl Drop for Mcp {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn mcp(args: &[String]) -> Result<()> {
-    let mut server = Mcp::start(args)?;
-    let info = server.call(
-        "initialize",
-        json!({"protocolVersion":"2025-06-18",
-        "capabilities":{}, "clientInfo":{"name":"simple-harness", "version":"0.1"}}),
-    )?;
-    println!("Connected: {}", serde_json::to_string_pretty(&info)?);
-    server.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))?;
-    let mut cursor: Option<String> = None;
-    loop {
-        let params = cursor.as_ref().map_or(json!({}), |c| json!({"cursor":c}));
-        let page = server.call("tools/list", params)?;
-        println!("{}", serde_json::to_string_pretty(&page)?);
-        cursor = page["nextCursor"].as_str().map(str::to_owned);
-        if cursor.is_none() {
-            break;
-        }
-    }
-    println!("Enter a tool name, then JSON object arguments. /quit exits.");
-    while let Some(name) = prompt("tool> ")? {
-        if name.is_empty() || name == "/quit" {
-            break;
-        }
-        let Some(args) = prompt("arguments> ")? else {
-            break;
-        };
-        let args: Value = match serde_json::from_str(&args) {
-            Ok(Value::Object(map)) => Value::Object(map),
-            _ => {
-                eprintln!("Arguments must be a JSON object");
-                continue;
-            }
-        };
-        match server.call("tools/call", json!({"name":name, "arguments":args})) {
-            Ok(result) => println!("{}", serde_json::to_string_pretty(&result)?),
-            Err(e) => eprintln!("Error: {e}"),
-        }
-    }
-    Ok(())
-}
-
-const USAGE: &str = "Usage:\n  agent-agnostic-harness chat <echo|openai|anthropic|codex|claude> [model]\n  agent-agnostic-harness a2a <json-rpc-url> <message...>\n  agent-agnostic-harness mcp <server-command> [args...]";
-
-fn run() -> Result<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd, provider] if cmd == "chat" => chat(provider, None),
-        [cmd, provider, model] if cmd == "chat" => chat(provider, Some(model)),
-        [cmd, url, message @ ..] if cmd == "a2a" && !message.is_empty() => {
-            a2a(url, &message.join(" "))
-        }
-        [cmd, server @ ..] if cmd == "mcp" && !server.is_empty() => mcp(server),
-        [cmd] if cmd == "help" || cmd == "--help" => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        _ => Err(USAGE.into()),
-    }
-}
-
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("Error: {error}");
         std::process::exit(1);
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn url_policy() {
-        assert!(validate_url("https://example.org/rpc").is_ok());
-        assert!(validate_url("http://127.0.0.1:8000/rpc").is_ok());
-        assert!(validate_url("http://example.org/rpc").is_err());
-        assert!(validate_url("https://user:pass@example.org/rpc").is_err());
+async fn execute(mut cli: Cli) -> Result<()> {
+    let command = cli.command.take().unwrap_or(Command::Chat {
+        agent: None,
+        model: None,
+    });
+    if matches!(command, Command::DemoMcp) {
+        return demo::mcp_server();
     }
-
-    #[test]
-    fn a2a_message_shape() {
-        let payload = a2a_payload("hello", "request-1");
-        assert_eq!(payload["method"], "message/send");
-        assert_eq!(payload["id"], "request-1");
-        assert_eq!(payload["params"]["message"]["parts"][0]["text"], "hello");
-        assert!(
-            Uuid::parse_str(payload["params"]["message"]["messageId"].as_str().unwrap()).is_ok()
-        );
+    if let Command::Sessions { action } = command {
+        return sessions(action.unwrap_or(Sessions::List), cli.json);
     }
-
-    #[test]
-    fn echo_reply() {
-        let messages = vec![json!({"role":"user", "content":"hello"})];
-        assert_eq!(
-            chat_reply(&client().unwrap(), "echo", None, &messages).unwrap(),
-            "hello"
-        );
+    let config = if matches!(command, Command::Demo { .. }) {
+        Config::default()
+    } else {
+        Config::load(cli.config.as_deref())?
+    };
+    let default = config.default_name().to_owned();
+    let runtime = Runtime::new(config)?;
+    match command {
+        Command::Chat { agent, model } => {
+            let name = agent.unwrap_or(default);
+            let spec = runtime.config.resolve(&name, model.as_deref())?;
+            let mut shell = Shell::new(runtime, name, spec, cli.session.clone())?;
+            interactive(&mut shell, &cli, None).await
+        }
+        Command::Run {
+            agent,
+            model,
+            workflow,
+            goal,
+        } => {
+            let goal = goal.join(" ");
+            let (name, spec, action) = if let Some(flow) = workflow {
+                (
+                    format!("flow-{flow}"),
+                    runtime.config.resolve("echo", None)?,
+                    Action::Workflow { flow, goal },
+                )
+            } else {
+                let name = agent.unwrap_or(default);
+                let spec = runtime.config.resolve(&name, model.as_deref())?;
+                (name, spec, Action::Chat(goal))
+            };
+            let mut shell = Shell::new(runtime, name, spec, cli.session.clone())?;
+            plain::run(&mut shell, &cli, action, false).await
+        }
+        Command::Demo { release, approve } => {
+            if approve {
+                cli.allow_tool.push(format!("metrics:{}", demo::TOOL));
+            }
+            let spec = runtime.config.resolve("echo", None)?;
+            let mut shell = Shell::new(runtime, "echo".into(), spec, cli.session.clone())?;
+            interactive(&mut shell, &cli, Some(Action::Demo(release))).await
+        }
+        Command::Agents { action } => {
+            agents(&runtime.config, action.unwrap_or(Agents::List), cli.json)
+        }
+        Command::Serve {
+            agent,
+            model,
+            port,
+            token_env,
+        } => {
+            let spec = runtime.config.resolve(&agent, model.as_deref())?;
+            ensure!(
+                spec.provider == "echo" || token_env.is_some(),
+                "Serving a connected provider requires --token-env NAME"
+            );
+            let token = token_env.as_deref().map(transport::secret).transpose()?;
+            let adapter = runtime.hosted_agent(&spec)?;
+            let description = if spec.description.is_empty() {
+                format!("{} text agent", spec.provider)
+            } else {
+                spec.description
+            };
+            let mut server = a2a::serve(agent.clone(), description, adapter, port, token).await?;
+            if cli.json {
+                output(
+                    true,
+                    &json!({"agent":agent,"url":server.url,"protocols":["0.3","1.0"]}),
+                )?;
+            } else {
+                println!(
+                    "Serving {agent} on {}\nA2A 0.3 + 1.0  ·  loopback only  ·  Ctrl+C to stop",
+                    server.url
+                );
+            }
+            tokio::select! {result=server.wait()=>result,signal=tokio::signal::ctrl_c()=>Ok(signal?)}
+        }
+        Command::A2a {
+            protocol,
+            token_env,
+            action,
+        } => remote(runtime, &cli, action, protocol, token_env).await,
+        Command::Mcp { command, env } => plain::manual_mcp(&command, &env, cli.json).await,
+        Command::DemoMcp | Command::Sessions { .. } => unreachable!(),
     }
+}
+
+async fn interactive(shell: &mut Shell, cli: &Cli, action: Option<Action>) -> Result<()> {
+    use std::io::IsTerminal;
+    if !cli.plain
+        && std::env::var_os("NO_COLOR").is_none()
+        && !cli.json
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::env::var("TERM").as_deref() != Ok("dumb")
+    {
+        return tui::run(shell, cli, action).await;
+    }
+    if let Some(action) = action {
+        plain::run(shell, cli, action, false).await
+    } else {
+        plain::chat(shell, cli).await
+    }
+}
+
+async fn remote(
+    runtime: Runtime,
+    cli: &Cli,
+    action: A2a,
+    version: Version,
+    token_env: Option<String>,
+) -> Result<()> {
+    let connect = |url: &str| Remote::new(transport::client()?, url, version, token_env.clone());
+    let result = match action {
+        A2a::Discover { url } => connect(&url)?.discover().await?,
+        A2a::Send {
+            message: m,
+            no_wait,
+        } => {
+            let client = connect(&m.url)?;
+            let value = client
+                .send(
+                    &m.text.join(" "),
+                    &Thread {
+                        context_id: m.context,
+                        task_id: m.task,
+                    },
+                    !no_wait,
+                )
+                .await?;
+            if no_wait {
+                value
+            } else {
+                client.wait(value).await?
+            }
+        }
+        A2a::Chat { url } => {
+            let spec = AgentSpec {
+                provider: "a2a".into(),
+                url: Some(url),
+                token_env,
+                protocol: version,
+                ..AgentSpec::default()
+            };
+            spec.validate()?;
+            let mut shell = Shell::new(runtime, "a2a".into(), spec, cli.session.clone())?;
+            return interactive(&mut shell, cli, None).await;
+        }
+        A2a::Status { url, id, wait } => {
+            let client = connect(&url)?;
+            let value = client.get(&id).await?;
+            if wait {
+                client.wait(value).await?
+            } else {
+                value
+            }
+        }
+        A2a::Cancel { url, id } => connect(&url)?.cancel(&id).await?,
+        A2a::List {
+            url,
+            context,
+            page_token,
+        } => {
+            connect(&url)?
+                .list(context.as_deref(), page_token.as_deref())
+                .await?
+        }
+        A2a::Stream(m) => {
+            return connect(&m.url)?
+                .stream(
+                    &m.text.join(" "),
+                    &Thread {
+                        context_id: m.context,
+                        task_id: m.task,
+                    },
+                    |event| println!("{event}"),
+                )
+                .await;
+        }
+        A2a::Legacy(args) => {
+            ensure!(args.len() > 1, "Usage  a2a URL MESSAGE");
+            connect(&args[0])?
+                .send(&args[1..].join(" "), &Thread::default(), true)
+                .await?
+        }
+    };
+    output(cli.json, &result)
+}
+
+fn sessions(action: Sessions, json_mode: bool) -> Result<()> {
+    let store = store::Store::open(&store::path()?)?;
+    match action {
+        Sessions::List => {
+            let sessions = store.list()?;
+            if json_mode {
+                return output(true, &sessions);
+            }
+            if sessions.is_empty() {
+                println!("No saved sessions. Add --session NAME to a chat or run.");
+            }
+            for s in sessions {
+                println!(
+                    "{:<18} {:>3} turns  {} UTC  {}",
+                    s.name,
+                    s.turns,
+                    s.updated,
+                    printable(&s.target)
+                );
+            }
+        }
+        Sessions::Show { name } => {
+            let runs = store.show(&name)?;
+            if json_mode {
+                return output(true, &runs);
+            }
+            for run in runs {
+                println!(
+                    "{} UTC\nyou> {}\nagent> {}\n",
+                    run.time,
+                    printable(&run.prompt),
+                    printable(&run.answer)
+                );
+            }
+        }
+        Sessions::Replay { name } => {
+            for run in store.show(&name)? {
+                if !json_mode {
+                    println!("{} UTC  ·  {}", run.time, printable(&run.prompt));
+                }
+                for event in run.events {
+                    if json_mode {
+                        output(true, &event)?;
+                    } else {
+                        println!(
+                            "{:>6} ms  {:<12} {:<15} {}",
+                            event.ms,
+                            printable(&event.agent),
+                            printable(&event.kind),
+                            printable(&event.detail)
+                        );
+                    }
+                }
+                if !json_mode {
+                    println!("{}\n", printable(&run.answer));
+                }
+            }
+        }
+        Sessions::Delete { name, yes } => {
+            ensure!(yes, "Confirm with --yes");
+            store.delete(&name)?;
+            if json_mode {
+                return output(true, &json!({"deleted":name}));
+            }
+            println!("Deleted {name}");
+        }
+    }
+    Ok(())
+}
+
+pub fn installed(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+fn agents(config: &Config, action: Agents, json_mode: bool) -> Result<()> {
+    match action {
+        Agents::List => {
+            if json_mode {
+                return output(
+                    true,
+                    &json!({"builtins":BUILTINS,"agents":config.agents,"workflows":config.workflows,"default":config.default_name()}),
+                );
+            }
+            println!("Agents  ·  default {}", config.default_name());
+            for name in BUILTINS {
+                let kind = match *name {
+                    "echo" => "offline",
+                    "ollama" => "local HTTP · model required",
+                    "openai" | "anthropic" => "API · model required",
+                    _ if installed(name) => "CLI · installed",
+                    _ => "CLI · missing",
+                };
+                println!("  {name:<16} {kind}");
+            }
+            for (name, spec) in &config.agents {
+                println!(
+                    "  {name:<16} {:<10} {}",
+                    spec.provider,
+                    printable(&spec.description)
+                );
+            }
+            for (name, flow) in &config.workflows {
+                println!(
+                    "  {name:<16} {}",
+                    flow.stages
+                        .iter()
+                        .map(|s| s.join(" + "))
+                        .collect::<Vec<_>>()
+                        .join(" → ")
+                );
+            }
+        }
+        Agents::Inspect { name } => {
+            let spec = config
+                .agents
+                .get(&name)
+                .cloned()
+                .or_else(|| {
+                    BUILTINS.contains(&name.as_str()).then(|| AgentSpec {
+                        provider: name,
+                        ..AgentSpec::default()
+                    })
+                })
+                .context("Unknown agent")?;
+            return output(json_mode, &spec);
+        }
+        Agents::Doctor => {
+            let mut checks = serde_json::Map::new();
+            for name in ["grok", "agy", "opencode", "codex", "claude"] {
+                checks.insert(name.into(), json!(installed(name)));
+            }
+            for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+                checks.insert(key.into(), json!(transport::secret(key).is_ok()));
+            }
+            if json_mode {
+                return output(true, &checks);
+            }
+            println!("Local checks · no prompts sent");
+            for (name, ok) in checks {
+                println!(
+                    "  {:<20} {}",
+                    name,
+                    if ok == true { "present" } else { "missing" }
+                );
+            }
+        }
+    }
+    Ok(())
 }

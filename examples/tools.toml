@@ -1,0 +1,16 @@
+# Run from the project root. Uses Grok, plus the demo's read-only MCP fixture.
+default_agent = "analyst"
+
+[mcp.canary]
+command = "./harness"
+args = ["demo-mcp"]
+
+[agents.analyst]
+provider = "grok"
+description = "Read a local canary report after approval"
+tools = ["canary.release_stats"]
+instructions = """
+If the user asks about a release, first request canary.release_stats with the release string, for example 2.4.1.
+If the latest message is a tool result, answer in one short sentence using only that evidence.
+When data is unavailable, say so and stop. Do not use any provider-native tools.
+"""

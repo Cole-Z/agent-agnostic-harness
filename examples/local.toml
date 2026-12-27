@@ -1,0 +1,20 @@
+# Two local command-line agents on macOS or Linux. No AI account is needed.
+# The first agent uppercases its input and the second echoes it.
+default_agent = "upper"
+
+[agents.upper]
+provider = "command"
+description = "Capitalize ASCII letters"
+command = { command = "tr", args = ["a-z", "A-Z"] }
+protocol = "1.0"
+
+[agents.copy]
+provider = "command"
+description = "Copy the input"
+command = { command = "cat" }
+protocol = "0.3"
+
+[workflows.compare]
+via_a2a = true
+description = "Compare two independent command-line agents"
+stages = [["upper", "copy"]]

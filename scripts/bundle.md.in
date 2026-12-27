@@ -1,0 +1,26 @@
+# Harness for the terminal
+
+This directory contains a native binary, a [25-second walkthrough](docs/demo.mp4) and [the runtime guide](docs/guide.md). Open a terminal in the extracted directory. No Rust installation is needed. Where the source guide uses Cargo or `target/debug/agent-agnostic-harness`, run the bundled `./harness` directly instead.
+
+## Run the local demo
+
+```sh
+./harness demo
+```
+
+Press **Y** for the local fixture. The first release passes. Enter `/demo 2.4.0` and approve again to see the regression. Declining the read also puts the release on hold. Three deterministic agents use real A2A connections and MCP stdio with fictional reports.
+
+Open `/trace` to see the handoffs. Use Ctrl+G for the agent picker, Ctrl+J for a newline, `/clear` for a fresh conversation and `/quit` to exit.
+
+## Use connected agents
+
+```sh
+./harness agents doctor
+./harness --config examples/team.toml
+```
+
+This configuration uses your existing Grok, OpenCode and AGY CLIs. Enter `/run review How should a CLI handle a slow tool?` to run the team. Each CLI must be installed and signed in. Prompts and reports go to the selected providers and may use paid quota.
+
+Start `./harness` alone for offline echo, or `./harness --config examples/local.toml run -w compare "hello"` to exercise two local commands without accounts.
+
+Only load configuration files and run MCP servers you trust. Saved history is opt-in and stored unencrypted. This local build has not been notarized for public distribution.

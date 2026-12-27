@@ -1,35 +1,119 @@
 # Agent-agnostic harness
 
-A small Rust CLI with separate chat, A2A and MCP clients. No secrets are stored by the harness. Chat history lives in memory for the session.
+Run an individual agent, connect providers over A2A, or delegate one goal to a team. The Rust CLI includes an interactive terminal, a scriptable line interface, and an MCP client that asks before calling a tool.
 
-## Build and test
+![The release review waiting for permission to read a fictional canary report](docs/terminal.png)
 
-Requires Rust and Cargo. From this folder:
+[Watch the 25-second walkthrough](docs/demo.mp4) · [Configuration and protocol guide](docs/guide.md) · [Verification](docs/testing.md)
+
+## Try it locally
+
+Run these commands in the project directory with a current stable Rust toolchain. Cargo downloads dependencies on the first build. The `./harness` launcher works on macOS and Linux. You can replace it with `cargo run --locked --`.
 
 ```sh
-cargo test
-cargo run -- help
-cargo run -- chat echo
+./harness demo
 ```
 
-Type a message, then `/quit` to exit or `/clear` to reset history. The echo provider works without an account.
+Press **Y** to read the local fixture. The metrics and test agents report to the release lead. Type `/demo 2.4.0` to review a regression, or run `/demo` and press **N** to see the result when evidence is withheld.
 
-## Chat providers
+| Release | Permission | Expected decision |
+| --- | --- | --- |
+| 2.4.1 | Allow | SHIP. The canary is within limits and all 128 checks pass. |
+| 2.4.0 | Allow | HOLD. Error rate and latency exceed limits, and two checks fail. |
+| Either | Decline | HOLD. The lead reports missing canary evidence. |
 
-`cargo run -- chat openai MODEL` uses the OpenAI Chat Completions API and `OPENAI_API_KEY`. `cargo run -- chat anthropic MODEL` uses the Anthropic Messages API and `ANTHROPIC_API_KEY`. Set the appropriate variable in your own shell; do not commit keys. Choose an available model for your account. Each turn sends the in-memory conversation to the selected provider.
+The three demo agents are deterministic Rust programs. Their release data is fictional. Discovery, A2A 0.3 and 1.0 requests, task continuation, MCP stdio and permission checks all run locally. No AI account is needed.
 
-`cargo run -- chat codex` and `cargo run -- chat claude` are optional bridges to the installed official CLIs. Sign in through each vendor's own CLI first, following its documentation. The harness invokes Codex in read-only sandbox mode and Claude with tools disabled; it does not implement OAuth, read token files, or transfer credentials between providers. CLI flags and account availability may change. These bridges are separate from API keys and were not exercised with an account.
+## Use real agents
 
-## Agent-to-agent
+```sh
+./harness agents doctor
+./harness chat grok
+./harness chat agy
+./harness chat opencode
+./harness chat codex
+```
 
-`cargo run -- a2a https://agent.example/rpc "Hello"` sends one A2A 0.3 JSON-RPC `message/send` text message to the specified endpoint and prints the raw result. Use the agent's advertised JSON-RPC URL. The client accepts HTTPS or loopback HTTP only and does not follow redirects. It does not discover cards, authenticate, stream, poll tasks, or resume contexts. A task result is not necessarily a completed answer.
+Each CLI uses its own sign-in. The doctor checks for executables and environment variables without submitting prompts. Run `./harness` alone for an offline echo session.
 
-## MCP
+### Run a three-provider review
 
-`cargo run -- mcp SERVER_COMMAND ARG...` launches a local stdio MCP server, initializes it, lists tools (including pages), and lets you explicitly call a tool with JSON object arguments. `/quit` exits. Only start servers you trust: they inherit your environment and run as your user. Server-initiated client requests are not supported. This is a manual tool client, not automatic tool use by the chat model. Remote HTTP/SSE transports and OAuth are not implemented.
+```sh
+./harness --config examples/team.toml
+```
 
-## Scope
+In the terminal, enter `/run review How should we handle a tool request that times out?` Then use `/trace` to inspect the handoffs. For a single scripted run, use the following command.
 
-This is a starter, not a complete A2A or MCP implementation. It has no persistence, retries, streaming, provider-agnostic tool orchestration or built-in credential management. API and CLI integrations require the user's own access and network connection. Review the target and content before sending; tool calls can have side effects.
+```sh
+./harness --config examples/team.toml run --workflow review --trace \
+  "How should we handle a tool request that times out?"
+```
 
-Protocol references: https://a2a-protocol.org/ and https://modelcontextprotocol.io/
+```text
+                 ┌─ planner    Grok       A2A 1.0 ─┐
+Your goal ───────┤                                 ├─ editor   AGY   A2A 1.0 ── answer
+                 └─ reviewer   OpenCode   A2A 0.3 ─┘
+```
+
+[The review configuration](examples/team.toml) opens temporary bearer-protected loopback servers. Grok and OpenCode get the goal in parallel. AGY receives the goal and both answers. The harness stops the servers when each step ends. This sends text to the selected providers and may use paid quota.
+
+For an offline workflow using two ordinary executables, try `./harness --config examples/local.toml run -w compare "Hello"`.
+
+## Terminal controls
+
+| Action | Control |
+| --- | --- |
+| Choose an agent or change models | Ctrl+G, `/agents` or `/use AGENT [MODEL]` |
+| Browse and complete commands | `/`, arrows, Tab, Enter |
+| Compose multiline input | Ctrl+J, Alt+Enter or bracketed paste |
+| Edit the current line | Ctrl+A, Ctrl+E, Ctrl+W, Ctrl+U |
+| Recall a prompt or scroll results | Up/Down or Page Up/Page Down and the mouse wheel |
+| See workflows, tools or the last timeline | `/workflows`, `/tools`, `/trace` |
+| Allow a tool once or decline | Y to allow. N, Enter or Esc to decline. |
+| Start or resume saved history | `/session NAME` |
+| Clear local context and detach history | `/clear` |
+| Stop waiting or exit | Esc during a run, `/quit` to exit |
+| Send a literal leading slash | `//example` |
+
+## Connect two terminals
+
+Start an echo agent in the first terminal.
+
+```sh
+./harness serve echo --port 8001
+```
+
+Use the second terminal to inspect its Agent Card, open a conversation, or stream task events.
+
+```sh
+./harness a2a discover http://127.0.0.1:8001/
+./harness a2a chat http://127.0.0.1:8001/
+./harness a2a stream http://127.0.0.1:8001/ "Hello" --protocol 1.0
+```
+
+See [the guide](docs/guide.md) for serving signed-in providers, writing a TOML registry, requesting tools and managing tasks.
+
+## Scripts and history
+
+```sh
+./harness demo --plain --approve
+./harness demo --json --approve --session release-check
+./harness sessions replay release-check
+./harness run -a echo --json "Hello"
+printf 'Hello\n/quit\n' | ./harness chat echo
+```
+
+Sessions stay in memory unless you choose a name. Saved prompts, answers and events are **plain text in SQLite**. Tool arguments and results may be sensitive. Use trusted configuration files and servers. Provider CLIs manage their own storage, permissions and credentials independently.
+
+## Build and verify
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+The optimized executable is `target/release/agent-agnostic-harness`. Tests use local processes and loopback sockets. None of the default tests contacts a live model.
+
+To build a native ZIP with the executable, examples and walkthrough, run `./scripts/package.sh` on macOS or Linux with `zip` installed. The archive appears in `target/dist/`.

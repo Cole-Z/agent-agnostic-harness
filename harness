@@ -1,0 +1,5 @@
+#!/bin/sh
+# Project-local launcher. Keep the caller's directory for relative config paths.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec cargo run --quiet --locked --manifest-path "$root/Cargo.toml" -- "$@"

@@ -1,1 +1,10 @@
 /target
+/.taste-skill
+/harness.toml
+/.harness
+.env
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+__pycache__/

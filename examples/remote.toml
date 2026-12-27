@@ -1,0 +1,14 @@
+# Run './harness serve echo --port 8001' in another terminal.
+default_agent = "remote"
+
+[agents.remote]
+provider = "a2a"
+url = "http://127.0.0.1:8001/"
+protocol = "1.0"
+description = "Local A2A agent"
+# For a private server, name a shell variable here instead of putting a key in TOML.
+# token_env = "HARNESS_TOKEN"
+
+[workflows.compare]
+description = "Compare direct and A2A echo"
+stages = [["echo", "remote"]]
