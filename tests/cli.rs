@@ -345,3 +345,236 @@ args=["demo-mcp"]
         assert!(error.contains(reason), "{error}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn follow_up_chat_keeps_the_answer_without_replaying_tool_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tools.toml");
+    let script = r#"
+prompt=$(/bin/cat)
+case "$prompt" in
+  *followup) printf '%s' "$prompt" ;;
+  *"Tool result"*) echo reviewed ;;
+  *) echo '{"tool":"canary.release_stats","arguments":{"release":"2.4.1"}}' ;;
+esac
+"#;
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+[agents.reviewer]
+provider = "command"
+instructions = "Review the release."
+tools = ["canary.release_stats"]
+[agents.reviewer.command]
+command = "/bin/sh"
+args = ["-c", '''{script}''']
+[mcp.canary]
+command = '{BIN}'
+args = ["demo-mcp"]
+"#
+        ),
+    )
+    .unwrap();
+    let result = input(
+        &[
+            "--config",
+            path.to_str().unwrap(),
+            "--json",
+            "--allow-tool",
+            "reviewer:canary.release_stats",
+            "chat",
+            "reviewer",
+        ],
+        "first\nfollowup\n/quit\n",
+    );
+    let turns: Vec<Value> = stdout(&result)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(turns[0]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "tool_result"));
+    let transcript = turns[1]["reply"]["text"].as_str().unwrap();
+    assert!(
+        transcript.starts_with("User: first\n\nAssistant: reviewed\n\nUser: Review the release.")
+    );
+    assert_eq!(transcript.matches("Available tools:").count(), 1);
+    assert!(!transcript.contains("Tool result") && !transcript.contains("p95_ms"));
+}
+
+#[cfg(unix)]
+#[test]
+fn primary_cli_adapters_preserve_stdin_flags_and_public_replies() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("request");
+    let prompt = "test 'literal' $HOME 界";
+    for (name, args) in [
+        (
+            "grok",
+            vec![
+                "--tools",
+                "",
+                "--no-subagents",
+                "--no-memory",
+                "--disable-web-search",
+                "--max-turns",
+                "1",
+                "--model",
+                "fixture",
+                "-p",
+            ],
+        ),
+        (
+            "agy",
+            vec![
+                "--sandbox",
+                "--disable-slash-commands",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "fixture",
+            ],
+        ),
+        (
+            "codex",
+            vec![
+                "exec",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "--color",
+                "never",
+                "--model",
+                "fixture",
+                "-",
+            ],
+        ),
+    ] {
+        // Each name resolves only to this fixture. Never invoke a user's CLI.
+        let exe = dir.path().join(name);
+        std::fs::write(&exe, r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "$RECORD.args"
+/bin/cat > "$RECORD"
+case "$0" in
+  */agy)
+    echo '{"event":"thinking","text":"ignored"}'
+    echo '{"event":"result","result":{"status":"OK","response":"public","usage":{"total_tokens":9}}}' ;;
+  *) echo public ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = command(&["--json", "run", "-a", name, "-m", "fixture", prompt])
+            .env("PATH", dir.path())
+            .env("RECORD", &record)
+            .output()
+            .unwrap();
+        let result: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(result["reply"]["text"], "public");
+        assert_eq!(
+            std::fs::read_to_string(record.with_extension("args"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            args
+        );
+        let body = std::fs::read_to_string(&record).unwrap();
+        if name == "agy" {
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap(),
+                json!({"event":"user","message":{"content":prompt}})
+            );
+            assert_eq!(result["reply"]["usage"]["total_tokens"], 9);
+            assert!(!out.stdout.windows(7).any(|w| w == b"ignored"));
+        } else {
+            assert_eq!(body, prompt);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_discovery_is_local_and_preserves_the_json_registry() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("called");
+    // A regular file without execute bits must not be reported as installed.
+    std::fs::write(dir.path().join("grok"), "").unwrap();
+    let stub = dir.path().join("agy");
+    std::fs::write(&stub, "#!/bin/sh\n: > \"$MARKER\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let check = |args: &[&str]| {
+        let output = command(args)
+            .env("PATH", dir.path())
+            .env("MARKER", &marker)
+            .output()
+            .unwrap();
+        stdout(&output)
+    };
+    for action in ["list", "doctor"] {
+        let output = check(&["agents", action]);
+        let names: Vec<_> = output
+            .lines()
+            .skip(1)
+            .take(3)
+            .map(|row| row.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(names, ["grok", "agy", "codex"]);
+    }
+    let doctor: Value = serde_json::from_str(&check(&["--json", "agents", "doctor"])).unwrap();
+    assert_eq!(doctor["grok"], false);
+    assert_eq!(doctor["agy"], true);
+    let registry: Value = serde_json::from_str(&check(&["--json", "agents"])).unwrap();
+    assert_eq!(registry["default"], "echo");
+    assert_eq!(
+        registry["builtins"],
+        json!(agent_agnostic_harness::config::BUILTINS)
+    );
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_prompt_does_not_start_mcp_or_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("started");
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+[agents.test]
+provider = "command"
+instructions = "Use the local fixture."
+command = {{command = "/usr/bin/touch", args = ['{0}']}}
+tools = ["fixture.read"]
+[mcp.fixture]
+command = "/usr/bin/touch"
+args = ['{0}']
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let out = command(&[
+        "--config",
+        config.to_str().unwrap(),
+        "run",
+        "-a",
+        "test",
+        "   ",
+    ])
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(!marker.exists());
+}

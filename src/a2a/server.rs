@@ -364,7 +364,7 @@ async fn start(
     }
     let mut conv = Conversation::default();
     let mut history = Vec::<Value>::new();
-    let (id, ctx) = if let Some(task_id) = message["taskId"].as_str() {
+    let (id, ctx, continuation) = if let Some(task_id) = message["taskId"].as_str() {
         let idx = records
             .iter()
             .position(|r| r.version == v && r.task.borrow()["id"] == task_id)
@@ -379,10 +379,10 @@ async fn start(
         }
         conv = records[idx].conversation.clone();
         history = current["history"].as_array().cloned().unwrap_or_default();
-        records.remove(idx);
         (
             task_id.to_owned(),
             current["contextId"].as_str().unwrap().to_owned(),
+            Some(idx),
         )
     } else {
         let ctx = message["contextId"]
@@ -402,18 +402,21 @@ async fn start(
             }
             conv = r.conversation.clone();
         }
-        (crate::id(), ctx)
+        (crate::id(), ctx, None)
     };
-    if records.len() >= 64 {
+    let before = conv.clone();
+    conv.push(Role::User, text);
+    conv.check_size().map_err(|_| BAD)?;
+    // A rejected turn must not consume a pending task or evict another record.
+    if let Some(idx) = continuation {
+        records.remove(idx);
+    } else if records.len() >= 64 {
         let idx = records
             .iter()
             .position(|r| r.abort.is_none() && state(&r.task.borrow()) != "input-required")
             .ok_or(BUSY)?;
         records.remove(idx);
     }
-    let before = conv.clone();
-    conv.push(Role::User, text);
-    conv.check_size().map_err(|_| BAD)?;
     history.push(message.clone());
     let mut task =
         json!({"id":id,"contextId":ctx,"status":{"state":v.state("working")},"history":history});

@@ -92,7 +92,8 @@ pub async fn reply(spec: &AgentSpec, conv: &Conversation) -> Result<Reply> {
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| {
-            format!("Could not start {provider}. Check PATH and run '{provider} --help'")
+            let program = cmd.as_std().get_program().to_string_lossy();
+            format!("Could not start {program}. Check the executable and PATH")
         })?;
     let mut stdin = child.stdin.take().context("CLI input")?;
     let stdout = child.stdout.take().context("CLI output")?;

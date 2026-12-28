@@ -14,10 +14,14 @@ impl Agent for Example {
     async fn respond(&self, conv: &Conversation) -> Result<Reply> {
         match conv.prompt()? {
             "slow" => tokio::time::sleep(Duration::from_secs(10)).await,
-            "ask" => {
+            prompt @ ("ask" | "large question") => {
                 return Ok(Reply {
                     needs_input: true,
-                    ..Reply::text("Which color?")?
+                    ..Reply::text(if prompt == "large question" {
+                        "x".repeat(500 * 1024)
+                    } else {
+                        "Which color?".into()
+                    })?
                 })
             }
             "fail" => anyhow::bail!("private diagnostics"),
@@ -65,6 +69,29 @@ async fn discover_send_resume_and_follow_up() -> Result<()> {
                 2
             );
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_continuation_does_not_consume_the_pending_task() -> Result<()> {
+    for v in [Version::V03, Version::V1] {
+        let (_server, client) = setup(v).await?;
+        let first = a2a::reply(
+            &client
+                .send("large question", &Thread::default(), true)
+                .await?,
+        )?;
+        let id = first.remote.task_id.as_deref().unwrap();
+        // The request fits the HTTP limit, but this continuation would put the
+        // whole conversation over 512 KiB. A shorter response must still work.
+        assert!(client
+            .send(&"a".repeat(16 * 1024), &first.remote, true)
+            .await
+            .is_err());
+        assert_eq!(a2a::state(&client.get(id).await?), "input-required");
+        let next = a2a::reply(&client.send("blue", &first.remote, true).await?)?;
+        assert_eq!(next.text, "3 turns: blue");
     }
     Ok(())
 }

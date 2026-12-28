@@ -60,9 +60,19 @@ impl Conversation {
     }
 
     pub fn check_size(&self) -> Result<()> {
+        self.check_bounds(0, 0)
+    }
+
+    pub(crate) fn check_next(&self, prompt: &str) -> Result<()> {
+        ensure!(!prompt.trim().is_empty(), "Expected user input");
+        self.check_bounds(1, prompt.len())
+    }
+
+    fn check_bounds(&self, messages: usize, bytes: usize) -> Result<()> {
         ensure!(
-            self.messages.len() <= 256
-                && self.messages.iter().map(|m| m.content.len()).sum::<usize>() <= 512 * 1024,
+            self.messages.len() + messages <= 256
+                && self.messages.iter().map(|m| m.content.len()).sum::<usize>() + bytes
+                    <= 512 * 1024,
             "Conversation limit reached. Use /clear or start a new session"
         );
         Ok(())

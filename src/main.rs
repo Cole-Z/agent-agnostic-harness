@@ -304,8 +304,43 @@ fn sessions(action: Sessions, json_mode: bool) -> Result<()> {
 }
 
 pub fn installed(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let path = dir.join(name);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                path.is_file() || path.with_extension("exe").is_file()
+            }
+        })
+    })
+}
+
+// Presentation order is independent of the registry, JSON and offline default.
+fn agent_order() -> impl Iterator<Item = &'static str> {
+    const FIRST: [&str; 3] = ["grok", "agy", "codex"];
+    FIRST
+        .into_iter()
+        .chain(BUILTINS.iter().copied().filter(|n| !FIRST.contains(n)))
+}
+
+fn is_cli(name: &str) -> bool {
+    BUILTINS.contains(&name) && !matches!(name, "echo" | "ollama" | "openai" | "anthropic")
+}
+
+fn agent_kind(name: &str) -> &'static str {
+    match name {
+        "echo" => "offline",
+        "ollama" => "local HTTP · model required",
+        "openai" | "anthropic" => "API · model required",
+        _ if installed(name) => "CLI on PATH",
+        _ => "CLI missing",
+    }
 }
 
 fn agents(config: &Config, action: Agents, json_mode: bool) -> Result<()> {
@@ -318,15 +353,8 @@ fn agents(config: &Config, action: Agents, json_mode: bool) -> Result<()> {
                 );
             }
             println!("Agents  ·  default {}", config.default_name());
-            for name in BUILTINS {
-                let kind = match *name {
-                    "echo" => "offline",
-                    "ollama" => "local HTTP · model required",
-                    "openai" | "anthropic" => "API · model required",
-                    _ if installed(name) => "CLI · installed",
-                    _ => "CLI · missing",
-                };
-                println!("  {name:<16} {kind}");
+            for name in agent_order() {
+                println!("  {name:<16} {}", agent_kind(name));
             }
             for (name, spec) in &config.agents {
                 println!(
@@ -361,23 +389,17 @@ fn agents(config: &Config, action: Agents, json_mode: bool) -> Result<()> {
             return output(json_mode, &spec);
         }
         Agents::Doctor => {
-            let mut checks = serde_json::Map::new();
-            for name in ["grok", "agy", "opencode", "codex", "claude"] {
-                checks.insert(name.into(), json!(installed(name)));
-            }
-            for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
-                checks.insert(key.into(), json!(transport::secret(key).is_ok()));
-            }
+            let keys = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+            let checks = agent_order()
+                .filter(|name| is_cli(name))
+                .map(|name| (name, installed(name)))
+                .chain(keys.map(|key| (key, transport::secret(key).is_ok())));
             if json_mode {
-                return output(true, &checks);
+                return output(true, &checks.collect::<std::collections::BTreeMap<_, _>>());
             }
             println!("Local checks · no prompts sent");
             for (name, ok) in checks {
-                println!(
-                    "  {:<20} {}",
-                    name,
-                    if ok == true { "present" } else { "missing" }
-                );
+                println!("  {:<20} {}", name, if ok { "present" } else { "missing" });
             }
         }
     }
