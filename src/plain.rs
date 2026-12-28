@@ -36,6 +36,27 @@ pub fn is_allowed(grants: &[String], agent: &str, tool: &str) -> bool {
     grants.iter().any(|g| g == &format!("{agent}:{tool}"))
 }
 
+/// Keep the approval display valid JSON while making hidden controls visible.
+/// The tool receives the original arguments, never this display string.
+pub fn approval_args(args: &Value) -> String {
+    use std::fmt::Write;
+    let mut visible = String::new();
+    for c in args.to_string().chars() {
+        match c {
+            '\u{7f}'..='\u{9f}'
+            | '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}' => {
+                write!(visible, "\\u{:04x}", c as u32).unwrap();
+            }
+            _ => visible.push(c),
+        }
+    }
+    visible
+}
+
 pub async fn run(shell: &mut Shell, cli: &Cli, action: Action, chatting: bool) -> Result<()> {
     let (reporter, mut updates) = Reporter::channel();
     let mut events = vec![];
@@ -76,7 +97,7 @@ pub async fn run(shell: &mut Shell, cli: &Cli, action: Action, chatting: bool) -
                                 "Allow {} to call {} with {}? [y/N] ",
                                 printable(&agent),
                                 printable(&tool),
-                                args
+                                approval_args(&args)
                             ))?
                             .is_some_and(|a| {
                                 matches!(a.to_ascii_lowercase().as_str(), "y" | "yes")
@@ -188,4 +209,18 @@ pub async fn manual_mcp(command: &[String], env: &[String], json_mode: bool) -> 
         anyhow::bail!("One or more MCP calls failed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_json_round_trips_invisible_controls() {
+        let args = json!({"path": "file\u{202e}txt\u{2066} \u{0085}文", "line":"a\nb"});
+        let display = approval_args(&args);
+        assert!(display.contains("\\u202e"));
+        assert!(!display.contains(['\u{202e}', '\u{2066}', '\u{0085}', '\n']));
+        assert_eq!(serde_json::from_str::<Value>(&display).unwrap(), args);
+    }
 }

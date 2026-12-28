@@ -160,6 +160,15 @@ impl Agent for Specialist {
     }
 }
 
+/// The terminal shows the same handoffs that the runtime will execute.
+pub fn workflow() -> Workflow {
+    Workflow {
+        description: "Release review".into(),
+        via_a2a: false,
+        stages: vec![vec!["metrics".into(), "tests".into()], vec!["lead".into()]],
+    }
+}
+
 pub async fn run(version: &str, r: &Reporter) -> Result<Outcome> {
     if metrics(version).is_none() {
         bail!("Choose {CLEAN} or {REGRESSION}");
@@ -220,14 +229,7 @@ pub async fn run(version: &str, r: &Reporter) -> Result<Outcome> {
             env: vec![],
         },
     );
-    config.workflows.insert(
-        FLOW.into(),
-        Workflow {
-            description: "Release review".into(),
-            via_a2a: false,
-            stages: vec![vec!["metrics".into(), "tests".into()], vec!["lead".into()]],
-        },
-    );
+    config.workflows.insert(FLOW.into(), workflow());
     let runtime = Runtime::new(config)?;
     let result = runtime.run(FLOW, &goal(version), r).await;
     drop(servers);

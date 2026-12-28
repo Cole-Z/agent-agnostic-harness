@@ -90,12 +90,10 @@ impl Shell {
         Ok(())
     }
 
-    pub fn switch(&mut self, name: &str, model: Option<&str>) -> Result<()> {
-        let spec = self.runtime.config.resolve(name, model)?;
+    pub fn switch(&mut self, name: &str, spec: AgentSpec) {
         self.name = name.to_owned();
         self.spec = spec;
         self.clear();
-        Ok(())
     }
     pub fn clear(&mut self) {
         self.conversation = Conversation::default();
@@ -126,7 +124,11 @@ impl Shell {
             self.runtime.clone(),
             self.name.clone(),
             self.spec.clone(),
-            self.conversation.clone(),
+            if action.is_chat() {
+                self.conversation.clone()
+            } else {
+                Conversation::default()
+            },
         );
         async move {
             match action {

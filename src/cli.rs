@@ -7,7 +7,14 @@ use std::path::PathBuf;
     version,
     name = "agent-agnostic-harness",
     about = "Chat, delegate work and serve agents over A2A",
-    after_help = "Examples\n  agent-agnostic-harness demo\n  agent-agnostic-harness chat grok\n  agent-agnostic-harness run --agent agy 'Summarize the A2A protocol'\n  agent-agnostic-harness serve echo --port 8001"
+    after_help = "Start without a registry for offline Echo. Press Ctrl+G to choose an agent.
+
+Examples
+  agent-agnostic-harness demo
+  agent-agnostic-harness chat grok
+  agent-agnostic-harness run --agent agy 'Summarize the A2A protocol'
+  agent-agnostic-harness chat codex
+  agent-agnostic-harness serve echo --port 8001"
 )]
 pub struct Cli {
     /// Load a trusted TOML registry
@@ -25,7 +32,7 @@ pub struct Cli {
     /// Pre-approve an exact AGENT:SERVER.TOOL for this invocation
     #[arg(long, global = true, value_name = "GRANT")]
     pub allow_tool: Vec<String>,
-    /// Show the run timeline in plain mode
+    /// Open the run timeline or print it to stderr in plain mode
     #[arg(long, global = true)]
     pub trace: bool,
     #[command(subcommand)]

@@ -1,13 +1,13 @@
 mod editor;
+mod menu;
 mod view;
 use crate::{
     cli::Cli,
-    plain::is_allowed,
+    plain::{approval_args, is_allowed},
     shell::{parse_workflow, Action, Shell},
 };
 use agent_agnostic_harness::{
     agent::Role,
-    config::BUILTINS,
     demo, printable,
     runtime::{Event, Outcome, Reporter, Update, Updates},
 };
@@ -22,14 +22,20 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use editor::Editor;
-use futures_util::StreamExt;
+use futures_util::{poll, StreamExt};
+use menu::Menu;
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
     collections::VecDeque,
     io,
+    task::Poll,
     time::{Duration, Instant},
 };
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::{
+    sync::{mpsc::error::TryRecvError, oneshot},
+    task::JoinHandle,
+};
+use view::{Page, Panel};
 
 struct Guard;
 impl Drop for Guard {
@@ -60,55 +66,68 @@ pub async fn run(shell: &mut Shell, cli: &Cli, initial: Option<Action>) -> Resul
     if let Some(action) = initial {
         app.start(action);
     }
-    let mut reader = EventStream::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(70));
-    let mut redraw = true;
+    let mut reader = EventStream::new().filter(|event| {
+        std::future::ready(match event {
+            Ok(Input::Mouse(m)) => matches!(
+                m.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            ),
+            Ok(Input::Key(k)) => k.kind != KeyEventKind::Release,
+            _ => true,
+        })
+    });
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     while !app.exit {
-        if redraw {
-            terminal.draw(|frame| view::draw(frame, &mut app))?;
-        }
+        terminal.draw(|frame| view::draw(frame, &mut app))?;
+        let animate = app.job.is_some() && app.approvals.is_empty() && !app.too_small;
         tokio::select! {
-            item=reader.next()=>{
-                let Some(input)=item else{break;};
-                if let Err(err)=app.input(input?){app.error(&format!("{err:#}"));}
-                redraw=true;
+            biased;
+            _ = &mut interrupt => break,
+            input = reader.next() => {
+                let Some(input) = input else { break };
+                app.handle(input?);
+                // Finish the buffered burst before showing another permission.
+                // A fixed batch size could turn held keys into fresh decisions.
+                while !app.exit {
+                    let Poll::Ready(Some(input)) = poll!(reader.next()) else { break };
+                    let input = input?;
+                    if !app.approvals.is_empty() && matches!(input, Input::Key(KeyEvent {
+                        code: Key::Char('y' | 'Y' | 'n' | 'N') | Key::Enter | Key::Esc, ..
+                    })) { continue; }
+                    app.handle(input);
+                }
             },
-            _=tick.tick()=>{
-                redraw=app.job.is_some();
-                app.update().await;
-            },
-            _=tokio::signal::ctrl_c()=>break,
+            update = Job::next(&mut app.job) => app.update(update).await,
+            _ = tokio::time::sleep(Duration::from_millis(100)), if animate => {},
         }
     }
     Ok(())
 }
-
-const COMMANDS: &[(&str, &str)] = &[
-    ("/agents", "Choose a provider or named agent"),
-    ("/demo", "Run a local A2A release review"),
-    ("/use", "Switch agent and optional model"),
-    ("/run", "Start a configured workflow"),
-    ("/workflows", "Show configured stages"),
-    ("/tools", "Show this agent’s allowed MCP tools"),
-    ("/session", "Save or resume a named session"),
-    ("/trace", "Inspect the last run’s events"),
-    ("/clear", "Start fresh without deleting saved history"),
-    ("/help", "Show commands and keyboard shortcuts"),
-    ("/quit", "Close the workspace"),
-];
 
 struct Approval {
     agent: String,
     tool: String,
     args: String,
     answer: oneshot::Sender<bool>,
+    review: view::Review,
 }
 struct Job {
     handle: JoinHandle<Result<Outcome>>,
     updates: Updates,
     action: Action,
+    stages: Vec<Vec<String>>,
     start: Instant,
 }
+impl Job {
+    async fn next(job: &mut Option<Self>) -> Option<Update> {
+        match job {
+            Some(job) => job.updates.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         self.handle.abort();
@@ -134,20 +153,21 @@ struct App<'a> {
     shell: &'a mut Shell,
     cli: &'a Cli,
     entries: VecDeque<Entry>,
-    rendered: Vec<ratatui::text::Line<'static>>,
-    render_width: usize,
+    transcript: view::Transcript,
     events: Vec<Event>,
     approvals: VecDeque<Approval>,
     job: Option<Job>,
     editor: Editor,
     exit: bool,
-    selected: usize,
-    hide_menu: bool,
+    menu: Menu,
+    warning: Option<String>,
     scroll: usize,
     max_scroll: usize,
-    approval_scroll: usize,
+    page: usize,
+    tokens: u64,
+    too_small: bool,
     elapsed: Option<Duration>,
-    show_trace: bool,
+    panel: Option<Panel>,
     banner: Option<String>,
 }
 
@@ -157,30 +177,42 @@ impl<'a> App<'a> {
             shell,
             cli,
             entries: VecDeque::new(),
-            rendered: vec![],
-            render_width: 0,
+            transcript: view::Transcript::default(),
             events: vec![],
             approvals: VecDeque::new(),
             job: None,
             editor: Editor::default(),
             exit: false,
-            selected: 0,
-            hide_menu: false,
+            menu: Menu::default(),
+            warning: None,
             scroll: 0,
             max_scroll: 0,
-            approval_scroll: 0,
+            page: 1,
+            tokens: 0,
+            too_small: false,
             elapsed: None,
-            show_trace: cli.trace,
+            panel: None,
             banner: None,
         };
         app.restore();
+        let provider = &app.shell.spec.provider;
+        if crate::is_cli(provider) && !crate::installed(provider) {
+            app.warning = Some(format!("{provider} missing from PATH · Ctrl+G to switch"));
+        }
         app
     }
     fn restore(&mut self) {
         self.entries.clear();
-        self.render_width = 0;
+        self.editor = Editor::default();
+        self.transcript = view::Transcript::default();
         for message in &self.shell.conversation.messages {
             let (kind, title) = if message.role == Role::User {
+                let mut prompt = printable(&message.content);
+                let trimmed = prompt.trim_start();
+                if trimmed.starts_with('/') {
+                    prompt.insert(prompt.len() - trimmed.len(), '/');
+                }
+                self.editor.remember(&prompt);
                 (Kind::User, "You")
             } else {
                 (Kind::Agent, self.shell.name.as_str())
@@ -192,12 +224,13 @@ impl<'a> App<'a> {
             });
         }
         self.scroll = 0;
+        self.max_scroll = 0;
         self.events.clear();
         self.elapsed = None;
     }
     fn add(&mut self, kind: Kind, title: impl Into<String>, text: impl Into<String>) {
-        self.render_width = 0;
         if self.entries.len() >= 256 {
+            self.transcript = view::Transcript::default();
             self.entries.pop_front();
         }
         self.entries.push_back(Entry {
@@ -214,10 +247,16 @@ impl<'a> App<'a> {
         self.banner = None;
         self.elapsed = None;
         self.events.clear();
-        let title = match &action {
-            Action::Demo(_) => "Release review · local fixtures".into(),
-            Action::Workflow { flow, .. } => format!("Workflow · {flow}"),
-            _ => "You".to_owned(),
+        let (title, stages) = match &action {
+            Action::Demo(_) => (
+                "Release review · local fixtures".into(),
+                demo::workflow().stages,
+            ),
+            Action::Workflow { flow, .. } => (
+                format!("Workflow · {flow}"),
+                self.shell.runtime.config.workflows[flow].stages.clone(),
+            ),
+            Action::Chat(_) => ("You".to_owned(), vec![]),
         };
         self.add(Kind::User, title, action.label());
         let (reporter, updates) = Reporter::channel();
@@ -226,6 +265,7 @@ impl<'a> App<'a> {
             handle,
             updates,
             action,
+            stages,
             start: Instant::now(),
         });
     }
@@ -233,69 +273,97 @@ impl<'a> App<'a> {
         if let Some(request) = self.approvals.pop_front() {
             let _ = request.answer.send(accepted);
         }
-        self.approval_scroll = 0;
     }
     fn cancel(&mut self) {
         self.job = None;
         self.approvals.clear();
-        self.approval_scroll = 0;
         self.add(
             Kind::Note,
             "Stopped",
-            "Stopped waiting locally. Remote tasks may continue.",
+            "Local run canceled. Remote tasks may continue.",
         );
+        self.banner = Some("Ctrl+P edit prompt".into());
     }
 
-    async fn update(&mut self) {
-        let Some(job) = self.job.as_mut() else {
-            return;
-        };
-        let done = job.handle.is_finished();
-        let mut pending = vec![];
-        while let Ok(update) = job.updates.try_recv() {
-            pending.push(update);
+    // Drain a burst in one frame. The last reporter drops when the run ends,
+    // so a closed channel also signals that the final result can be collected.
+    async fn update(&mut self, mut next: Option<Update>) {
+        while let Some(update) = next {
+            self.receive(update);
+            next = match self.job.as_mut().unwrap().updates.try_recv() {
+                Ok(event) => Some(event),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            };
         }
-        for update in pending {
-            match update {
-                Update::Event(event) => {
-                    self.events.push(event);
-                }
-                Update::Approval {
-                    agent,
-                    tool,
-                    args,
-                    answer,
-                } => {
-                    if is_allowed(&self.cli.allow_tool, &agent, &tool) {
-                        let _ = answer.send(true);
-                    } else {
-                        self.approvals.push_back(Approval {
-                            agent,
-                            tool,
-                            args: args.to_string(),
-                            answer,
-                        });
-                        self.scroll = 0;
-                    }
+        self.finish().await;
+    }
+
+    fn receive(&mut self, update: Update) {
+        match update {
+            Update::Event(event) => {
+                self.events.push(event);
+            }
+            Update::Approval {
+                agent,
+                tool,
+                args,
+                answer,
+            } => {
+                if is_allowed(&self.cli.allow_tool, &agent, &tool) {
+                    let _ = answer.send(true);
+                } else {
+                    self.approvals.push_back(Approval {
+                        agent,
+                        tool,
+                        args: approval_args(&args),
+                        answer,
+                        review: view::Review::default(),
+                    });
+                    self.scroll = 0;
                 }
             }
         }
-        if !done {
-            return;
-        }
+    }
+
+    async fn finish(&mut self) {
         let mut job = self.job.take().unwrap();
         self.approvals.clear();
         self.elapsed = Some(job.start.elapsed());
+        self.tokens = self
+            .events
+            .iter()
+            .filter(|e| e.kind == "usage")
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.detail).ok())
+            .map(|u| {
+                u["total_tokens"].as_u64().unwrap_or_else(|| {
+                    let counts = u.get("tokens").unwrap_or(&u);
+                    ["input_tokens", "output_tokens", "input", "output"]
+                        .iter()
+                        .filter_map(|k| counts[*k].as_u64())
+                        .fold(0u64, u64::saturating_add)
+                })
+            })
+            .fold(0u64, u64::saturating_add);
         let result = (&mut job.handle)
             .await
             .context("Agent stopped unexpectedly")
             .and_then(|v| v);
+        let route = view::route(&self.events);
+        if !route.is_empty() {
+            let label = if job.action.is_chat() { "MCP" } else { "Route" };
+            self.add(Kind::Trace, label, route);
+        }
         match result {
-            Err(err) => self.error(&format!("{err:#}")),
+            Err(err) => {
+                self.error(&format!("{err:#}"));
+                self.banner = Some(if self.events.is_empty() {
+                    "Ctrl+P edit prompt".into()
+                } else {
+                    "Ctrl+P edit prompt  ·  /trace".into()
+                });
+            }
             Ok(outcome) => {
-                if !job.action.is_chat() {
-                    self.add(Kind::Trace, "Route", view::route(&self.events));
-                }
                 let (kind, title) = match &job.action {
                     Action::Demo(_) => (Kind::Decision, "Lead · release decision".to_owned()),
                     Action::Workflow { flow, .. } => (Kind::Agent, flow.clone()),
@@ -306,7 +374,12 @@ impl<'a> App<'a> {
                 };
                 self.add(kind, title, &outcome.reply.text);
                 if let Err(err) = self.shell.apply(&job.action, outcome, &self.events) {
-                    self.error(&format!("Saving history failed. {err:#}"));
+                    // Keep the successful turn in memory. A stale session version
+                    // cannot be safely reused or retried on the operator's behalf.
+                    self.shell.session = None;
+                    self.error(&format!("History not saved. {err:#}"));
+                    self.banner = Some("In memory · /session NAME to reopen".into());
+                    return;
                 }
                 if matches!(job.action, Action::Demo(_)) {
                     let other = if matches!(&job.action, Action::Demo(v) if v==demo::REGRESSION) {
@@ -314,213 +387,188 @@ impl<'a> App<'a> {
                     } else {
                         demo::REGRESSION
                     };
-                    self.banner = Some(format!(
-                        "Try /demo {other} for the other release, or /trace for event details."
-                    ));
+                    self.banner = Some(format!("/demo {other}  ·  /trace for details"));
+                }
+                if self.cli.trace && kind != Kind::Note {
+                    self.trace();
                 }
             }
-        }
-        if self.show_trace {
-            self.trace();
         }
     }
 
     fn trace(&mut self) {
         if self.events.is_empty() {
-            self.add(Kind::Note, "Trace", "No run yet.");
+            self.banner = Some("No run yet.".into());
             return;
         }
-        self.add(
-            Kind::Trace,
-            "Last run",
-            self.events
-                .iter()
-                .map(|e| {
-                    format!(
-                        "{:>5} ms   {:<10} {:<14}  {}",
-                        e.ms, e.agent, e.kind, e.detail
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
-    fn choices(&self) -> Vec<(String, String)> {
-        if self.hide_menu || self.job.is_some() {
-            return vec![];
-        }
-        let text = &self.editor.text;
-        let mut list = Vec::new();
-        if let Some(prefix) = text.strip_prefix("/use ") {
-            for (name, spec) in &self.shell.runtime.config.agents {
-                if name.starts_with(prefix) {
-                    list.push((
-                        format!("/use {name}"),
-                        format!("{} · {}", spec.provider, printable(&spec.description)),
-                    ));
-                }
-            }
-            for &name in BUILTINS.iter().filter(|n| n.starts_with(prefix)) {
-                let description = match name {
-                    "echo" => "Offline · returns your input",
-                    "openai" | "anthropic" => "API · add a model",
-                    "ollama" => "Local API · add a model",
-                    _ if crate::installed(name) => "CLI · installed",
-                    _ => "CLI · missing",
-                };
-                list.push((format!("/use {name}"), description.into()));
-            }
-        } else if let Some(prefix) = text.strip_prefix("/run ") {
-            for (name, flow) in &self.shell.runtime.config.workflows {
-                if name.starts_with(prefix) {
-                    list.push((format!("/run {name}"), printable(&flow.description)));
-                }
-            }
-        } else if text.starts_with('/') && !text.contains(' ') {
-            for &(name, description) in COMMANDS.iter().filter(|(n, _)| n.starts_with(text)) {
-                list.push((name.into(), description.into()));
-            }
-        }
-        list
+        self.panel = Some(Panel::new(Page::Trace));
     }
     fn set(&mut self, value: &str) {
         self.editor.replace(value.to_owned());
-        self.selected = 0;
-        self.hide_menu = false;
+        self.menu.reset();
+    }
+    fn insert(&mut self, value: &str) {
+        if !self.menu.picking() {
+            self.banner = None;
+        }
+        if !self.editor.insert(value) {
+            self.warning = Some("64 KiB limit. Nothing inserted.".into());
+        }
+        self.menu.reset();
     }
     fn submit(&mut self) -> Result<()> {
-        let choices = self.choices();
-        if let Some((command, _)) = choices.get(self.selected) {
-            if command != &self.editor.text {
-                self.editor.replace(command.clone());
-            }
-            if command.starts_with("/run ")
-                || matches!(
-                    command.as_str(),
-                    "/use openai" | "/use anthropic" | "/use ollama"
-                )
-            {
+        let mut input = self.editor.text.clone();
+        if let Some((command, _)) = self.choices().get(self.menu.selected) {
+            if command.starts_with("/run ") {
                 self.set(&format!("{command} "));
                 return Ok(());
             }
+            if matches!(command.as_str(), "/clear" | "/quit") && input != *command {
+                self.set(command);
+                return Ok(());
+            }
+            input.clone_from(command);
         }
-        let text = self.editor.submit();
-        self.selected = 0;
-        self.hide_menu = false;
+        if self.menu.picking() {
+            return self.switch(&input);
+        }
+        self.menu.reset();
         self.banner = None;
-        if text.is_empty() {
+        let trimmed = input.trim_start();
+        if trimmed.is_empty() {
+            self.set("");
             return Ok(());
         }
-        if !text.starts_with('/') || text.starts_with("//") {
-            self.start(Action::Chat(if text.starts_with("//") {
-                text[1..].into()
-            } else {
-                text
-            }));
+        // Leading spaces are meaningful in code, but must not turn a local
+        // slash command into a message sent to the selected provider.
+        if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+            self.editor.remember(&input);
+            self.set("");
+            if trimmed.starts_with("//") {
+                input.remove(input.len() - trimmed.len());
+            }
+            self.start(Action::Chat(input));
             return Ok(());
         }
-        let (cmd, rest) = text.split_once(char::is_whitespace).unwrap_or((&text, ""));
+        let text = trimmed.trim_end();
+        let (cmd, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let rest = rest.trim();
+        if matches!(cmd, "/quit" | "/exit" | "/clear") {
+            ensure!(
+                rest.is_empty(),
+                "Use {cmd} alone, or // for a literal slash"
+            );
+        }
         match cmd {
             "/quit" | "/exit" => self.exit = true,
-            "/help" => {
-                let mut table = COMMANDS
-                    .iter()
-                    .map(|(c, d)| format!("{c:<14}{d}"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                table.push_str("\n\nCtrl+G  agents    Ctrl+J  newline    Tab  complete\nPgUp/PgDn  scroll    Esc  cancel    //  literal slash");
-                self.add(Kind::Note, "Keyboard & commands", table);
-            }
+            "/help" => self.panel = Some(Panel::new(Page::Help)),
             "/clear" => {
                 self.shell.clear();
                 self.restore();
             }
-            "/agents" | "/use" if rest.is_empty() => self.set("/use "),
-            "/use" => {
-                let mut fields = rest.split_whitespace();
-                let name = fields.next().context("Supply an agent name")?;
-                let model = fields.next();
-                ensure!(fields.next().is_none(), "Usage  /use AGENT [MODEL]");
-                if matches!(name, "grok" | "agy" | "opencode" | "codex" | "claude") {
-                    ensure!(crate::installed(name), "{name} was not found in PATH");
+            "/agents" | "/use" if rest.is_empty() => {
+                self.set("");
+                self.toggle_picker();
+                return Ok(());
+            }
+            "/use" => return self.switch(rest),
+            "/run" => {
+                let workflows = &self.shell.runtime.config.workflows;
+                ensure!(
+                    !workflows.is_empty(),
+                    "No workflows loaded. Use --config FILE or try /demo."
+                );
+                if rest.is_empty() {
+                    self.set("/run ");
+                    return Ok(());
                 }
-                self.shell.switch(name, model)?;
-                self.restore();
-                self.banner = Some(format!("Switched to {name} · fresh context"));
+                let name = rest.split_whitespace().next().unwrap();
+                ensure!(
+                    workflows.contains_key(name),
+                    "Unknown workflow '{name}'. See /workflows."
+                );
+                let action = parse_workflow(rest)?;
+                self.editor.remember(text);
+                self.start(action);
             }
-            "/run" if rest.is_empty() && !self.shell.runtime.config.workflows.is_empty() => {
-                self.set("/run ")
+            "/session" if rest.is_empty() => {
+                self.set("/session ");
+                return Ok(());
             }
-            "/run" => self.start(parse_workflow(rest)?),
-            "/session" if rest.is_empty() => self.set("/session "),
             "/session" => {
                 self.shell.resume(rest)?;
                 self.restore();
                 self.banner = Some(format!("Saving new turns to {rest}"));
             }
             "/trace" => self.trace(),
-            "/workflows" => {
-                let flows = self
-                    .shell
-                    .runtime
-                    .config
-                    .workflows
-                    .iter()
-                    .map(|(name, flow)| {
-                        format!(
-                            "{name}  {}",
-                            flow.stages
-                                .iter()
-                                .map(|s| s.join(" + "))
-                                .collect::<Vec<_>>()
-                                .join(" → ")
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                self.add(
-                    Kind::Note,
-                    "Workflows",
-                    if flows.is_empty() {
-                        "Load a registry with --config FILE.".into()
-                    } else {
-                        flows.join("\n")
-                    },
-                );
-            }
-            "/tools" => {
-                let tools = &self.shell.spec.tools;
-                self.add(
-                    Kind::Note,
-                    "MCP tools",
-                    if tools.is_empty() {
-                        "No tools allowed for this agent.".into()
-                    } else {
-                        tools.join("\n")
-                    },
-                );
-            }
+            "/workflows" => self.panel = Some(Panel::new(Page::Workflows)),
+            "/tools" => self.panel = Some(Panel::new(Page::Tools)),
             "/demo" => {
                 let version = if rest.is_empty() { demo::CLEAN } else { rest };
                 ensure!(
                     matches!(version, demo::CLEAN | demo::REGRESSION),
                     "Choose 2.4.0 or 2.4.1"
                 );
+                self.editor.remember(text);
                 self.start(Action::Demo(version.into()));
             }
             _ => anyhow::bail!("Unknown command. Type /help or use // to send a literal slash."),
         }
+        self.set("");
         Ok(())
     }
+    fn handle(&mut self, input: Input) {
+        if let Err(err) = self.input(input) {
+            self.warning = Some(printable(&format!("{err:#}")));
+        }
+    }
     fn input(&mut self, input: Input) -> Result<()> {
+        // Don't submit hidden drafts or grant an unseen request after a resize.
+        if let Input::Resize(w, h) = input {
+            self.too_small |= !view::fits(w, h);
+            return Ok(());
+        }
+        if self.too_small {
+            if let Input::Key(key) = input {
+                if key.kind == KeyEventKind::Press
+                    && key.code == Key::Char('c')
+                    && key.modifiers.contains(Mod::CONTROL)
+                {
+                    self.exit = true;
+                } else if matches!(key.code, Key::Enter | Key::Esc | Key::Char('n' | 'N')) {
+                    self.approve(false);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(panel) = &mut self.panel {
+            if panel.handle(&input) {
+                return Ok(());
+            }
+            self.panel = None;
+            if matches!(
+                input,
+                Input::Key(KeyEvent {
+                    code: Key::Esc | Key::Enter,
+                    ..
+                })
+            ) {
+                return Ok(());
+            }
+        }
         if let Input::Paste(text) = input {
-            if self.job.is_none() {
-                self.editor.insert(&text);
-                self.hide_menu = true;
+            if self.job.is_none() && self.approvals.is_empty() {
+                self.warning = None;
+                self.insert(&text);
+                self.menu.hidden = !self.menu.picking();
             }
             return Ok(());
         }
         if let Input::Mouse(mouse) = input {
+            if let Some(request) = self.approvals.front_mut() {
+                request.review.wheel(mouse.kind);
+                return Ok(());
+            }
             match mouse.kind {
                 MouseEventKind::ScrollUp => self.scroll = (self.scroll + 3).min(self.max_scroll),
                 MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(3),
@@ -540,6 +588,13 @@ impl<'a> App<'a> {
             return Ok(());
         }
         let ctrl = modifiers.contains(Mod::CONTROL);
+        self.warning = None;
+        if self.menu.picking()
+            && (code == Key::Esc || (ctrl && matches!(code, Key::Char('c' | 'g' | 'd'))))
+        {
+            self.toggle_picker();
+            return Ok(());
+        }
         if ctrl && code == Key::Char('c') {
             if self.job.is_some() {
                 self.cancel();
@@ -550,75 +605,88 @@ impl<'a> App<'a> {
             }
             return Ok(());
         }
-        if !self.approvals.is_empty() {
+        if let Some(request) = self.approvals.front_mut() {
             match code {
-                Key::Char('y' | 'Y') if modifiers.is_empty() || modifiers == Mod::SHIFT => {
+                Key::Char('y' | 'Y')
+                    if kind == KeyEventKind::Press
+                        && (modifiers.is_empty() || modifiers == Mod::SHIFT)
+                        && request.review.ready() =>
+                {
                     self.approve(true)
                 }
-                Key::Enter | Key::Esc | Key::Char('n' | 'N') => self.approve(false),
-                Key::PageDown | Key::Down => self.approval_scroll += 1,
-                Key::PageUp | Key::Up => {
-                    self.approval_scroll = self.approval_scroll.saturating_sub(1)
+                Key::Enter | Key::Esc | Key::Char('n' | 'N') if kind == KeyEventKind::Press => {
+                    self.approve(false)
                 }
-                _ => {}
+                _ => request.review.navigate(code),
             }
             return Ok(());
         }
         match code {
-            Key::PageUp => self.scroll = (self.scroll + 8).min(self.max_scroll),
-            Key::PageDown => self.scroll = self.scroll.saturating_sub(8),
+            Key::PageUp => self.scroll = (self.scroll + self.page).min(self.max_scroll),
+            Key::PageDown => self.scroll = self.scroll.saturating_sub(self.page),
+            Key::Home if ctrl => self.scroll = self.max_scroll,
+            Key::End if ctrl => self.scroll = 0,
             Key::Esc if self.job.is_some() => self.cancel(),
+            Key::Esc if self.scroll > 0 => self.scroll = 0,
             _ if self.job.is_some() => {}
             Key::Esc => {
                 if !self.choices().is_empty() {
-                    self.hide_menu = true;
+                    self.menu.hidden = true;
                 } else {
                     self.set("");
                 }
             }
             Key::Char('d') if ctrl && self.editor.text.is_empty() => self.exit = true,
-            Key::Char('g') if ctrl => self.set("/use "),
+            Key::Char('g') if ctrl => self.toggle_picker(),
+            Key::Char('u') if ctrl && self.menu.picking() && self.editor.text.is_empty() => {
+                self.toggle_picker()
+            }
             Key::Char('u') if ctrl => self.set(""),
-            Key::Char('w') if ctrl => self.editor.erase_word(),
+            Key::Char('w') if ctrl => {
+                self.editor.erase_word();
+                self.menu.reset();
+            }
+            Key::Char(c @ ('p' | 'n')) if ctrl && !self.menu.picking() => {
+                self.banner = None;
+                self.editor.recall(c == 'p');
+                self.menu.hidden = true;
+            }
             Key::Home => self.editor.home(),
             Key::End => self.editor.end(),
             Key::Char('a') if ctrl => self.editor.home(),
             Key::Char('e') if ctrl => self.editor.end(),
+            Key::Left | Key::Right if modifiers.intersects(Mod::ALT | Mod::CONTROL) => {
+                self.editor.word(code == Key::Right);
+            }
+            Key::Char(c @ ('b' | 'f')) if modifiers == Mod::ALT => self.editor.word(c == 'f'),
             Key::Left => self.editor.left(),
             Key::Right => self.editor.right(),
             Key::Backspace => {
                 self.editor.backspace();
-                self.hide_menu = false;
-                self.selected = 0;
+                self.menu.hidden = false;
+                self.menu.selected = 0;
             }
-            Key::Delete => self.editor.delete(),
+            Key::Delete => {
+                self.editor.delete();
+                self.menu.reset();
+            }
             Key::Up | Key::Down => {
                 let n = self.choices().len();
                 if n == 0 {
-                    self.editor.recall(code == Key::Up);
-                    self.hide_menu = true;
+                    self.editor.vertical(code == Key::Up);
+                    self.menu.hidden = !self.menu.picking();
                 } else if code == Key::Up {
-                    self.selected = (self.selected + n - 1) % n;
+                    self.menu.selected = (self.menu.selected + n - 1) % n;
                 } else {
-                    self.selected = (self.selected + 1) % n;
+                    self.menu.selected = (self.menu.selected + 1) % n;
                 }
             }
-            Key::Tab => {
-                if let Some((command, _)) = self.choices().get(self.selected) {
-                    let add_space =
-                        matches!(command.as_str(), "/use" | "/run" | "/session" | "/demo")
-                            || command.contains(' ');
-                    self.set(&format!("{command}{}", if add_space { " " } else { "" }));
-                }
-            }
-            Key::Enter if modifiers.intersects(Mod::ALT | Mod::SHIFT) => self.editor.insert("\n"),
-            Key::Char('j') if ctrl => self.editor.insert("\n"),
+            Key::Tab => self.complete(),
+            Key::Enter if self.menu.picking() => self.submit()?,
+            Key::Enter if modifiers.intersects(Mod::ALT | Mod::SHIFT) => self.insert("\n"),
+            Key::Char('j') if ctrl => self.insert("\n"),
             Key::Enter => self.submit()?,
-            Key::Char(c) if !ctrl => {
-                self.editor.insert(&c.to_string());
-                self.selected = 0;
-                self.hide_menu = false;
-            }
+            Key::Char(c) if !ctrl => self.insert(c.encode_utf8(&mut [0; 4])),
             _ => {}
         }
         Ok(())
@@ -626,60 +694,4 @@ impl<'a> App<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use agent_agnostic_harness::{config::Config, runtime::Runtime};
-    use clap::Parser;
-    use ratatui::backend::TestBackend;
-
-    fn shell() -> Shell {
-        let runtime = Runtime::new(Config::default()).unwrap();
-        let spec = runtime.config.resolve("echo", None).unwrap();
-        Shell::new(runtime, "echo".into(), spec, None).unwrap()
-    }
-    fn render(app: &mut App<'_>, width: u16, height: u16) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| view::draw(f, app)).unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect()
-    }
-    #[test]
-    fn handles_resizes_and_slash_menu() {
-        let mut shell = shell();
-        let cli = Cli::parse_from(["harness"]);
-        let mut app = App::new(&mut shell, &cli);
-        assert!(render(&mut app, 88, 27).contains("/agents"));
-        app.set("/use ");
-        assert!(render(&mut app, 80, 24).contains("opencode"));
-        app.set("Hello 界");
-        app.add(Kind::Agent, "agent", "Test\n# Header\n**bold**".repeat(6));
-        for (width, height) in [(120, 38), (88, 26), (40, 14), (29, 10), (18, 5)] {
-            let display = render(&mut app, width, height);
-            assert!(display.contains("Hello") || display.contains("Enlarge"));
-        }
-    }
-    #[test]
-    fn approvals_never_accept_paste_or_enter() {
-        let mut shell = shell();
-        let cli = Cli::parse_from(["harness"]);
-        let mut app = App::new(&mut shell, &cli);
-        let (tx, mut rx) = oneshot::channel();
-        app.approvals.push_back(Approval {
-            agent: "agent".into(),
-            tool: "one.read".into(),
-            args: "{}".into(),
-            answer: tx,
-        });
-        assert!(render(&mut app, 44, 16).contains("one.read"));
-        app.input(Input::Paste("y".into())).unwrap();
-        assert!(rx.try_recv().is_err());
-        app.input(Input::Key(KeyEvent::new(Key::Enter, Mod::NONE)))
-            .unwrap();
-        assert!(!rx.try_recv().unwrap());
-    }
-}
+mod tests;

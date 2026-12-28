@@ -1,6 +1,12 @@
-use super::{App, Kind};
+mod approval;
+mod panel;
+pub(super) use panel::{Page, Panel};
+mod progress;
+mod transcript;
+use super::{editor::cell_chunks, App, Kind};
 use crate::shell::Action;
-use agent_agnostic_harness::{printable, runtime::Event, VERSION};
+use agent_agnostic_harness::{printable, runtime::Event};
+pub(super) use approval::Review;
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -9,6 +15,8 @@ use ratatui::{
     Frame,
 };
 use std::time::Duration;
+pub(super) use transcript::Transcript;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const BG: Color = Color::Rgb(16, 20, 25);
@@ -37,30 +45,46 @@ fn row(x: u16, y: u16, width: u16) -> Rect {
 }
 fn elapsed(d: Duration) -> String {
     if d.as_millis() < 1000 {
-        format!("{}ms", d.as_millis())
+        format!("{} ms", d.as_millis())
     } else {
-        format!("{:.1}s", d.as_secs_f32())
+        format!("{:.1} s", d.as_secs_f32())
     }
 }
 fn shorten(text: &str, width: usize) -> String {
-    let text = printable(text).replace(['\n', '\t'], " ");
-    if text.width() <= width {
-        return text;
+    if width == 0 {
+        return String::new();
     }
-    let mut out = String::new();
-    for c in text.chars() {
-        let mut s = [0; 4];
-        if out.width() + c.encode_utf8(&mut s).width() >= width {
+    // Long event details can be hundreds of kilobytes. Only inspect enough
+    // graphemes for the visible prefix, reserving one cell if we truncate.
+    let mut used = 0;
+    let mut prefix = 0;
+    let mut out = String::with_capacity(text.len().min(width));
+    for g in text.graphemes(true) {
+        let g = match g {
+            "\n" | "\r\n" | "\t" => " ",
+            _ if g.starts_with(char::is_control) => continue,
+            _ => g,
+        };
+        used += g.width();
+        if used > width {
+            out.truncate(prefix);
+            out.push('…');
             break;
         }
-        out.push(c);
+        out.push_str(g);
+        if used < width {
+            prefix = out.len();
+        }
     }
-    format!("{out}…")
+    out
 }
 fn wrap(text: &str, width: usize) -> Vec<String> {
+    if text.len() <= width {
+        return vec![text.to_owned()];
+    }
     textwrap::wrap(text, width.max(1))
-        .iter()
-        .map(|s| s.to_string())
+        .into_iter()
+        .map(|s| s.into_owned())
         .collect()
 }
 
@@ -75,343 +99,341 @@ pub fn route(events: &[Event]) -> String {
         .iter()
         .filter(|e| matches!(e.kind.as_str(), "approved" | "denied"))
     {
-        result.push_str(&format!("\nMCP  {}  ·  {}", event.detail, event.kind));
+        result.push_str(&format!(
+            "\n{}  ·  {}  ·  {}",
+            event.agent, event.detail, event.kind
+        ));
     }
-    result
+    result.trim_start().to_owned()
 }
 
 fn draw_header(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
     let Rect { x, y, width: w, .. } = area;
-    let mut left = vec![bold("▞ ", MINT), bold("harness", TEXT)];
-    if w >= 51 {
-        left.push(span(format!("  v{VERSION}"), MUTED));
-    }
-    if let Some(session) = &app.shell.session {
-        left.push(span("  /  ", LINE));
-        left.push(span(shorten(&session.name, (w / 4) as usize), BLUE));
-    } else if w > 62 {
-        if let Some(name) = std::env::current_dir()
-            .ok()
-            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-        {
-            left.push(span("  /  ", LINE));
-            left.push(span(shorten(&name, (w / 3) as usize), MUTED));
+    let shell = &app.shell;
+    let status = match app.job.as_ref().map(|job| &job.action) {
+        Some(Action::Demo(_)) => "demo · local".to_owned(),
+        Some(Action::Workflow { flow, .. }) => format!("{flow} · workflow"),
+        _ => {
+            let detail = match shell.spec.model.as_deref() {
+                Some(model) => Some(model),
+                None if shell.spec.provider == "echo" => Some("offline"),
+                None if shell.name != shell.spec.provider => Some(shell.spec.provider.as_str()),
+                _ => None,
+            };
+            match detail {
+                Some(label) if w >= 40 || shell.name.len() + 3 + label.width() <= 14 => {
+                    format!("{} · {label}", shell.name)
+                }
+                _ => shell.name.clone(),
+            }
         }
+    };
+    let status = shorten(&status, (w as usize / 2).max(14));
+    let left_width = w.saturating_sub(status.width() as u16 + 3);
+    let mut left = vec![bold("▞ ", MINT)];
+    let compact = left_width < 22 && shell.session.is_some();
+    if !compact {
+        left.push(bold("harness", TEXT));
     }
-    let label = if app.job.is_some() {
-        "running"
-    } else if app.shell.spec.provider == "echo" {
-        "offline"
-    } else {
-        "ready"
-    };
-    let right = if matches!(
-        app.job.as_ref().map(|job| &job.action),
-        Some(Action::Demo(_))
-    ) {
-        "demo · local".to_owned()
-    } else if let Some(Action::Workflow { flow, .. }) = app.job.as_ref().map(|job| &job.action) {
-        format!("{flow} · running")
-    } else if w >= 48 {
-        format!("{}  ·  {label}", app.shell.name)
-    } else {
-        shorten(&app.shell.name, 10)
-    };
-    let right = shorten(&right, w as usize / 2);
-    let left_width = w.saturating_sub(right.width() as u16 + 4);
+    if let Some(session) = &shell.session {
+        if !compact {
+            left.push(span("  /  ", LINE));
+        }
+        left.push(span(
+            shorten(
+                &session.name,
+                left_width.saturating_sub(if compact { 2 } else { 14 }) as usize,
+            ),
+            BLUE,
+        ));
+    }
     frame.render_widget(Line::from(left), row(x, y, left_width));
+    let dot = if app.approvals.is_empty() { MINT } else { GOLD };
     frame.render_widget(
-        Line::from(vec![span("● ", MINT), span(right, TEXT)]).right_aligned(),
+        Line::from(vec![span("● ", dot), span(status, TEXT)]).right_aligned(),
         row(x + left_width, y, w - left_width),
     );
     frame.render_widget(line("─".repeat(w as usize), LINE), row(x, y + 1, w));
 }
 
 fn welcome(frame: &mut Frame<'_>, app: &App<'_>, area: Rect) {
-    let w = area.width;
-    let h = area.height;
-    let mut rows = Vec::<Row>::new();
-    if w >= 44 && h >= 13 {
-        let mark = [
-            "█  █  ▄▀▀▄  █▀▀▄  █▄  █  █▀▀▀  ▄▀▀▀  ▄▀▀▀",
-            "█▀▀█  █▄▄█  █▄▄▀  █ ▀▄█  █▀▀   ▀▀▀▄  ▀▀▀▄",
-            "▀  ▀  ▀  ▀  ▀  ▀  ▀  ▀▀  ▀▀▀▀  ▀▀▀   ▀▀▀ ",
-        ];
-        rows.extend(mark.iter().map(|s| line(*s, MINT)));
-        rows.push(Line::default());
-    }
-    let greeting = if w < 45 && app.shell.spec.provider == "echo" {
-        "Offline test"
-    } else if w < 45 {
-        "Ready"
-    } else if app.shell.spec.provider == "echo" {
-        "Echo repeats your input locally."
+    let w = area.width as usize;
+    let compact = w < 44;
+    let shell = &app.shell;
+    let offline = shell.spec.provider == "echo";
+    let workflows = &shell.runtime.config.workflows;
+    let mut rows = Vec::new();
+    let greeting = if offline {
+        if w < 32 {
+            "Echo repeats your input."
+        } else {
+            "Echo repeats your input locally."
+        }
+    } else if !shell.spec.description.is_empty() {
+        &shell.spec.description
     } else {
         "Send a message to begin."
     };
-    rows.push(Line::from(vec![
-        bold(shorten(&app.shell.name, if w < 45 { 9 } else { 16 }), TEXT),
-        span("  /  ", LINE),
-        span(greeting, MUTED),
-    ]));
-    rows.push(Line::default());
-    let options = if w >= 45 {
-        [
-            ("/agents", "Choose an agent"),
-            ("/demo", "Run a local release review"),
-            ("/help", "Explore commands"),
-        ]
-    } else {
-        [
-            ("/agents", "Choose an agent"),
-            ("/demo", "Run a demo"),
-            ("/help", "Commands"),
-        ]
-    };
-    for (cmd, desc) in options {
-        rows.push(Line::from(vec![
-            bold(format!("{cmd:<10}"), BLUE),
-            span(desc, TEXT),
-        ]));
+    if area.height >= 4 {
+        rows.push(Line::from(bold(shorten(greeting, w.min(54)), TEXT)));
     }
-    if h >= 10 {
+    if area.height >= 5 {
         rows.push(Line::default());
-        let count = app.shell.runtime.config.workflows.len();
-        if count > 0 {
-            rows.push(line(
-                format!("/run  ·  {count} configured workflows"),
-                MUTED,
-            ));
-        } else if w >= 44 {
-            rows.push(line("Grok   ·   AGY   ·   OpenCode   ·   A2A", MUTED));
-        }
     }
-    let width = (rows.iter().map(Line::width).max().unwrap_or_default() as u16).min(w);
-    let height = (rows.len() as u16).min(h);
+    let mut option = |key: &str, description: &str| {
+        rows.push(Line::from(vec![
+            bold(format!("{key:<10}"), BLUE),
+            span(shorten(description, w.saturating_sub(10)), MUTED),
+        ]));
+    };
+    option(
+        "/agents",
+        if compact {
+            "Choose an agent"
+        } else if offline {
+            "Grok · AGY · Codex and more"
+        } else {
+            "Switch agent or model"
+        },
+    );
+    if workflows.is_empty() {
+        option(
+            "/demo",
+            if compact {
+                "Offline review"
+            } else {
+                "Review a release offline"
+            },
+        );
+    } else if workflows.len() == 1 {
+        option("/run", &format!("Run {}", workflows.keys().next().unwrap()));
+    } else {
+        option("/run", &format!("Browse {} workflows", workflows.len()));
+    }
+    option(
+        "/help",
+        if compact {
+            "Shortcuts"
+        } else {
+            "Commands and shortcuts"
+        },
+    );
+
+    let width = (rows.iter().map(Line::width).max().unwrap_or_default() as u16).min(area.width);
+    let height = (rows.len() as u16).min(area.height);
     let rect = Rect::new(
-        area.x + (w - width) / 2,
-        area.y + (h - height) / 2,
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
         width,
         height,
     );
     frame.render_widget(Paragraph::new(rows), rect);
 }
 
-fn formatted(text: &str, width: usize, kind: Kind) -> Vec<Row> {
-    let mut result = vec![];
-    let mut code = false;
-    for raw in text.split('\n') {
-        if kind == Kind::Agent && raw.starts_with("~~~") {
-            code = !code;
-            continue;
-        }
-        if kind == Kind::Agent && raw.starts_with("```") {
-            code = !code;
-            let label = raw[3..].trim();
-            if code && !label.is_empty() {
-                result.push(line(format!("  {label}"), MUTED));
-            }
-            continue;
-        }
-        let heading = kind == Kind::Agent
-            && raw.starts_with('#')
-            && raw.trim_start_matches('#').starts_with(' ');
-        let raw = if heading {
-            raw.trim_start_matches('#').trim_start()
-        } else {
-            raw
-        };
-        let color = match kind {
-            Kind::Error => RED,
-            Kind::Trace => MUTED,
-            Kind::Decision if raw.starts_with("SHIP") => MINT,
-            Kind::Decision if raw.starts_with("HOLD") => GOLD,
-            _ if code => BLUE,
-            _ => TEXT,
-        };
-        for chunk in wrap(raw, width.saturating_sub(2)) {
-            let prefix = if code { "│ " } else { "  " };
-            let mut spans = vec![span(prefix, LINE)];
-            if heading || (kind == Kind::Decision && matches!(color, MINT | GOLD)) {
-                spans.push(bold(chunk, color));
-            } else if kind == Kind::Decision
-                && (chunk.starts_with("metrics ") || chunk.starts_with("tests "))
-            {
-                let (name, report) = chunk.split_at(10.min(chunk.len()));
-                let (status, detail) = report.split_once(' ').unwrap_or((report, ""));
-                let tint = match status {
-                    "PASS" => MINT,
-                    "FAIL" => RED,
-                    _ => GOLD,
-                };
-                spans.extend([
-                    span(name, MUTED),
-                    bold(status, tint),
-                    span(format!(" {detail}"), TEXT),
-                ]);
-            } else if kind == Kind::Agent && !code {
-                for (i, part) in chunk.split("**").enumerate() {
-                    if i % 2 == 1 {
-                        spans.push(bold(part, color));
-                    } else {
-                        spans.push(span(part, color));
-                    }
-                }
-            } else {
-                spans.push(span(chunk, color));
-            }
-            result.push(Line::from(spans));
-        }
-    }
-    result
-}
-
-fn feed(frame: &mut Frame<'_>, app: &mut App<'_>, area: Rect) {
-    if area.height == 0 {
-        return;
-    }
-    if app.entries.is_empty() && app.job.is_none() {
-        welcome(frame, app, area);
-        return;
-    }
-    let mut rows = vec![];
-    let width = area.width as usize;
-    // Rewrap on resize or new messages, not on each spinner frame or keystroke.
-    if app.render_width != width {
-        for entry in &app.entries {
-            let (symbol, color) = match entry.kind {
-                Kind::User => ("›", BLUE),
-                Kind::Agent | Kind::Decision => ("◆", MINT),
-                Kind::Note => ("•", GOLD),
-                Kind::Error => ("!", RED),
-                Kind::Trace => ("↳", MUTED),
-            };
-            rows.push(Line::from(vec![
-                bold(format!("{symbol} "), color),
-                bold(entry.title.clone(), color),
-            ]));
-            rows.extend(formatted(&entry.text, width, entry.kind));
-            rows.push(Line::default());
-        }
-        app.rendered = std::mem::take(&mut rows);
-        app.render_width = width;
-    }
-    if let Some(job) = &app.job {
-        if !job.action.is_chat() {
-            for event in &app.events {
-                let (symbol, color, detail) = match event.kind.as_str() {
-                    "discovered" => ("◇", BLUE, event.detail.clone()),
-                    "stage" => ("→", TEXT, event.detail.clone()),
-                    "started"
-                        if !app
-                            .events
-                            .iter()
-                            .any(|e| e.agent == event.agent && e.kind == "discovered") =>
-                    {
-                        ("◇", BLUE, event.detail.clone())
-                    }
-                    "finished" => ("✓", MINT, format!("Completed in {}", event.detail)),
-                    "approved" => ("✓", MINT, format!("Allowed {}", event.detail)),
-                    "denied" => ("×", GOLD, format!("Declined {}", event.detail)),
-                    _ => continue,
-                };
-                rows.push(Line::from(vec![
-                    span(format!("{symbol} "), color),
-                    bold(format!("{:<10}", event.agent), TEXT),
-                    span(shorten(&detail, width.saturating_sub(12)), MUTED),
-                ]));
-            }
-        }
-        let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        let t = job.start.elapsed();
-        let status = if !app.approvals.is_empty() {
-            "Waiting for your decision"
-        } else {
-            "Working"
-        };
-        rows.push(Line::from(vec![
-            bold(spinner[(t.as_millis() / 90) as usize % spinner.len()], MINT),
-            span(format!(" {status}  ·  {}", elapsed(t)), MUTED),
-        ]));
-    }
-    app.max_scroll = (app.rendered.len() + rows.len()).saturating_sub(area.height as usize);
-    app.scroll = app.scroll.min(app.max_scroll);
-    let skipped = app.max_scroll - app.scroll;
-    frame.render_widget(
-        Paragraph::new(
-            app.rendered
-                .iter()
-                .chain(&rows)
-                .skip(skipped)
-                .take(area.height as usize)
-                .cloned()
-                .collect::<Vec<_>>(),
-        ),
-        area,
-    );
-}
-
-fn approval(frame: &mut Frame<'_>, app: &mut App<'_>, area: Rect) {
-    let request = app.approvals.front().unwrap();
+fn menu_rows(frame: &mut Frame<'_>, app: &App<'_>, choices: &[(String, String)], area: Rect) {
+    let selected = app.menu.selected;
+    let count = choices.len();
+    let visible = area.height.saturating_sub(1) as usize;
+    let skip = selected
+        .saturating_sub(visible / 2)
+        .min(count.saturating_sub(visible));
     let w = area.width as usize;
-    let question = format!(
-        "Allow {} to call {}?",
-        request.agent,
-        printable(&request.tool)
-    );
-    let mut rows = wrap(&question, w - 6)
-        .into_iter()
-        .map(|s| line(format!("  {s}"), TEXT))
-        .collect::<Vec<_>>();
-    if matches!(app.job.as_ref().map(|j| &j.action), Some(Action::Demo(_)))
-        && w >= 60
-        && area.height >= 7
+    let agents = app.menu.picking() || app.editor.text.starts_with("/use ");
+    let label = if agents {
+        "Agents"
+    } else if app.editor.text.starts_with("/run ") {
+        "Workflows"
+    } else {
+        "Commands"
+    };
+    let heading = if let Some(warning) = &app.warning {
+        line(shorten(&format!(" {warning}"), w), GOLD)
+    } else {
+        let mut title = vec![
+            bold(format!(" {label}"), TEXT),
+            span(format!("   {}/{count}", selected + 1), MUTED),
+        ];
+        if agents && app.shell.session.is_some() && w >= 48 {
+            title.push(span("  ·  Switching detaches session", GOLD));
+        }
+        Line::from(title)
+    };
+    frame.render_widget(heading, row(area.x, area.y, area.width));
+    let col = choices
+        .iter()
+        .map(|(cmd, _)| cmd.width() + 2)
+        .max()
+        .unwrap_or(0)
+        .clamp(11, (w / 2).min(30));
+    for (i, (cmd, detail)) in choices.iter().enumerate().skip(skip).take(visible) {
+        let active = selected == i;
+        let bg = if active { SELECT } else { PANEL };
+        let name = shorten(cmd, col - 1);
+        let parts = vec![
+            span(if active { " › " } else { "   " }, MINT),
+            bold(format!("{name:<col$}"), if active { MINT } else { TEXT }),
+            span(
+                shorten(detail, w - col - 4),
+                if active { TEXT } else { MUTED },
+            ),
+        ];
+        frame.render_widget(
+            Paragraph::new(Line::from(parts)).style(Style::default().bg(bg)),
+            row(area.x, area.y + 1 + (i - skip) as u16, area.width),
+        );
+    }
+}
+
+fn context_hint(app: &App<'_>, width: u16) -> Option<(String, Color)> {
+    let text = &app.editor.text;
+    if let Some(warning) = &app.warning {
+        return Some((warning.clone(), GOLD));
+    }
+    if let Some(target) = text
+        .strip_prefix("/use ")
+        .or_else(|| app.menu.picking().then_some(text.as_str()))
     {
-        rows.push(line(
-            "  Read the local canary report for this release.",
-            MUTED,
-        ));
+        if let Some((name, _)) = target.split_once(' ') {
+            let hint = match name {
+                "openai" | "anthropic" | "ollama" => "Enter a model name",
+                _ if app.supports_model(name) => "Optional model · Enter to choose",
+                "echo" => "Enter to choose echo",
+                _ if app.shell.runtime.config.agents.contains_key(name) => {
+                    "Enter to choose this agent"
+                }
+                _ => return Some(("No matching agents".into(), GOLD)),
+            };
+            return Some((hint.into(), MUTED));
+        }
+        if !app.menu.hidden {
+            return Some(("No matching agents".into(), GOLD));
+        }
     }
-    rows.extend(
-        wrap(&request.args, w - 6)
-            .into_iter()
-            .map(|s| line(format!("  {s}"), BLUE)),
-    );
-    let visible = (area.height as usize).saturating_sub(3);
-    let max = rows.len().saturating_sub(visible);
-    app.approval_scroll = app.approval_scroll.min(max);
-    let mut content = rows
-        .into_iter()
-        .skip(app.approval_scroll)
-        .take(visible)
-        .collect::<Vec<_>>();
-    let mut keys = vec![
-        bold("  Y ", MINT),
-        span(if w < 34 { "Allow  " } else { "Allow once   " }, TEXT),
-        bold("N ", GOLD),
-        span("Decline", TEXT),
-    ];
-    if max > 0 {
-        keys.push(span(
-            if w < 46 {
-                " ↑↓"
+    if text.starts_with("/session ") {
+        return Some(("Session name · saves future turns locally".into(), MUTED));
+    }
+    if let Some(rest) = text.strip_prefix("/run ") {
+        if let Some((name, _)) = rest.split_once(' ') {
+            if let Some(flow) = app.shell.runtime.config.workflows.get(name) {
+                return Some((
+                    format!("Enter a goal · {}", super::menu::route(&flow.stages)),
+                    MUTED,
+                ));
+            }
+        }
+        if app.shell.runtime.config.workflows.is_empty() {
+            return Some(("No workflows loaded · use --config FILE".into(), GOLD));
+        }
+        if !app.menu.hidden {
+            return Some(("No matching workflows · /workflows".into(), GOLD));
+        }
+    }
+    if text.starts_with("/demo ") {
+        return Some(("Release 2.4.1 or 2.4.0".into(), MUTED));
+    }
+    if app.scroll > 0 {
+        return Some((
+            if width < 50 {
+                format!("↑ {} lines · Esc latest", app.scroll)
             } else {
-                "   ↑↓ Scroll"
+                format!("↑ {} lines above latest  ·  Esc to return", app.scroll)
             },
-            MUTED,
+            BLUE,
         ));
     }
-    if content.len() < visible {
-        content.push(Line::default());
+    if !text.is_empty() && app.banner.is_none() {
+        return None;
     }
-    content.push(Line::from(keys));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(GOLD))
-        .title(bold(" MCP permission ", GOLD))
-        .style(Style::default().bg(PANEL));
-    frame.render_widget(Paragraph::new(content).block(block), area);
+    if let Some(last) = app
+        .entries
+        .back()
+        .filter(|e| e.kind == Kind::Decision && (width < 76 || app.page < 8))
+    {
+        let status = last.text.lines().next().unwrap_or("Review");
+        let tag = if last.text.contains("declined") {
+            "MCP declined"
+        } else {
+            "/trace"
+        };
+        return Some((
+            format!("{status} · {tag}"),
+            if status.starts_with("HOLD") {
+                GOLD
+            } else {
+                MINT
+            },
+        ));
+    }
+    if let Some(message) = &app.banner {
+        return Some((message.clone(), MUTED));
+    }
+    app.elapsed.map(|time| {
+        let usage = if app.tokens > 0 && width >= 50 {
+            format!("  ·  {} reported tokens", app.tokens)
+        } else {
+            String::new()
+        };
+        (
+            format!("Last run  {}{usage}  ·  /trace", elapsed(time)),
+            MUTED,
+        )
+    })
+}
+
+fn footer(frame: &mut Frame<'_>, app: &App<'_>, choice: Option<&str>, area: Rect) {
+    let width = area.width;
+    let menu = choice.is_some();
+    let asking = !app.approvals.is_empty();
+    let help = if asking {
+        if !app.approvals.front().unwrap().review.ready() {
+            if width >= 46 {
+                "PgDn review   End last   Enter declines"
+            } else {
+                "PgDn more  End last"
+            }
+        } else if width >= 46 {
+            "Enter or Esc declines"
+        } else {
+            "Enter declines"
+        }
+    } else if app.menu.picking() && !menu {
+        "Enter choose   Esc back"
+    } else if menu && width < 40 {
+        "↑↓ move  ↵ pick  Esc back"
+    } else if menu && width < 55 {
+        "↑↓ move   Tab fill   ↵ pick   Esc back"
+    } else if app.menu.picking() && choice.is_some_and(|name| app.supports_model(name)) {
+        "↑↓ move   Enter choose   Tab model   Esc back"
+    } else if menu {
+        "↑↓ move   Enter choose   Tab complete   Esc back"
+    } else if app.job.is_some() {
+        "Esc stop   PgUp scroll"
+    } else if width >= 65 {
+        "↵ send   Ctrl+J newline   Ctrl+G agents   / commands"
+    } else if width >= 42 {
+        "↵ send   Ctrl+G agents   / commands"
+    } else {
+        "↵ send   / commands"
+    };
+    let label = if asking {
+        format!("{} pending", app.approvals.len())
+    } else if app.shell.session.is_some() {
+        "saving locally".to_owned()
+    } else {
+        "in memory".to_owned()
+    };
+    let left = help.width() as u16 + 2;
+    frame.render_widget(line(format!(" {help}"), MUTED), area);
+    if width as usize > left as usize + label.width() {
+        frame.render_widget(
+            line(format!("{label} "), MUTED).right_aligned(),
+            row(area.x + left, area.y, width - left),
+        );
+    }
+}
+
+pub(super) fn fits(width: u16, height: u16) -> bool {
+    width >= 29 && height >= 10
 }
 
 pub fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
@@ -420,7 +442,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
         Block::default().style(Style::default().bg(BG).fg(TEXT)),
         size,
     );
-    if size.width < 29 || size.height < 10 {
+    app.too_small = !fits(size.width, size.height);
+    if app.too_small {
         frame.render_widget(
             Paragraph::new("Enlarge terminal\n29 × 10 minimum\nCtrl+C exits").centered(),
             size,
@@ -434,186 +457,112 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App<'_>) {
     let x = (size.width - width) / 2;
     let y = if size.height > 18 { 1 } else { 0 };
     draw_header(frame, app, Rect::new(x, y, width, 2));
+    if app.panel.is_some() {
+        let start = y + 3;
+        panel::draw(frame, app, Rect::new(x, start, width, size.height - start));
+        return;
+    }
     let bottom = size.height - 1;
-    let (lines, cy, cx) = app.editor.rows(width as usize - 6);
+    let (lines, cy, cx) = app.editor.layout(width as usize - 6);
     let asking = !app.approvals.is_empty();
+    let busy = app.job.is_some();
+    let progress = progress::rows(app, width as usize - 2);
     let composer_h = if asking {
-        if app
-            .approvals
-            .front()
-            .is_some_and(|request| request.args.width() + 6 >= width as usize)
-        {
-            (size.height / 2).clamp(6, 14)
-        } else {
-            (size.height / 3).clamp(6, 7)
-        }
+        approval::height(app, width, size.height)
+    } else if busy {
+        progress.len() as u16 + 2
     } else {
-        (lines.len() as u16).clamp(1, (size.height / 4).min(7)) + 2
+        lines.min((size.height / 4).min(7) as usize) as u16 + 2
     };
     let composer_y = bottom - composer_h;
     let top = y + 2;
     let choices = app.choices();
-    let visible = (choices.len() as u16)
-        .min(7)
-        .min(composer_y.saturating_sub(top + 1));
-    let has_hint = visible == 0 && !asking && composer_y > top + 3;
-    let feed_bottom = composer_y.saturating_sub(visible + u16::from(has_hint));
-    let pad = u16::from(feed_bottom > top + 4);
-    feed(
-        frame,
-        app,
-        Rect::new(x, top + pad, width, feed_bottom.saturating_sub(top + pad)),
-    );
+    let visible = choices.len().min(7) as u16;
+    let menu_height = if visible == 0 {
+        0
+    } else {
+        (visible + 1).min(composer_y.saturating_sub(top))
+    };
+    let progress_h = if asking {
+        (progress.len() as u16).min(composer_y.saturating_sub(top))
+    } else {
+        0
+    };
+    let hint = !asking
+        && !busy
+        && visible == 0
+        && (composer_y > top + 3 || app.warning.is_some() || app.menu.picking());
+    let feed_bottom = composer_y.saturating_sub(menu_height + u16::from(hint) + progress_h);
+    let pad = u16::from(feed_bottom > top + 5);
+    let area = Rect::new(x, top + pad, width, feed_bottom.saturating_sub(top + pad));
+    app.page = area.height.saturating_sub(1).max(1) as usize;
+    if !app.entries.is_empty() || (visible == 0 && !app.menu.picking()) {
+        transcript::feed(frame, app, area);
+    }
     if visible > 0 {
-        let skip = (app.selected + 1).saturating_sub(visible as usize);
-        for (i, (cmd, desc)) in choices.iter().enumerate().skip(skip).take(visible as usize) {
-            let active = app.selected == i;
-            let col = if width >= 60 { 23 } else { 14 };
-            let bg = if active { SELECT } else { PANEL };
-            let mut parts = vec![
-                span(if active { " › " } else { "   " }, MINT),
-                bold(
-                    format!("{:<col$}", shorten(cmd, col - 1)),
-                    if active { MINT } else { TEXT },
-                ),
-            ];
-            if width > 33 {
-                parts.push(span(shorten(desc, width as usize - col - 4), MUTED));
-            }
+        menu_rows(
+            frame,
+            app,
+            &choices,
+            Rect::new(x, composer_y - menu_height, width, menu_height),
+        );
+    } else if hint {
+        if let Some((message, color)) = context_hint(app, width) {
             frame.render_widget(
-                Paragraph::new(Line::from(parts)).style(Style::default().bg(bg)),
-                row(x, composer_y - visible + (i - skip) as u16, width),
+                line(shorten(&format!(" {message}"), width as usize), color),
+                row(x, composer_y - 1, width),
             );
         }
-    } else if has_hint {
-        let hint = if app.scroll > 0 && width < 50 {
-            format!("  ↑ {} lines   PgDn", app.scroll)
-        } else if app.scroll > 0 {
-            format!("  ↑ {} lines above latest  ·  PgDn to return", app.scroll)
-        } else if let Some(last) = app
-            .entries
-            .back()
-            .filter(|e| e.kind == Kind::Decision && (width < 76 || size.height < 24))
-        {
-            let status = last.text.lines().next().unwrap_or("Review");
-            if last.text.contains("declined") {
-                format!("  {status} · MCP declined")
-            } else {
-                format!("  {status} · /trace")
-            }
-        } else if let Some(message) = &app.banner {
-            format!("  {message}")
-        } else if let Some(elapsed_time) = app.elapsed {
-            let usage = app
-                .events
-                .iter()
-                .filter(|e| e.kind == "usage")
-                .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.detail).ok())
-                .map(|u| {
-                    u["total_tokens"].as_u64().unwrap_or_else(|| {
-                        let counts = u.get("tokens").unwrap_or(&u);
-                        ["input_tokens", "output_tokens", "input", "output"]
-                            .iter()
-                            .filter_map(|k| counts[*k].as_u64())
-                            .fold(0u64, u64::saturating_add)
-                    })
-                })
-                .fold(0u64, u64::saturating_add);
-            if usage > 0 {
-                format!(
-                    "  Last run  {}  ·  {usage} reported tokens  ·  /trace",
-                    elapsed(elapsed_time)
-                )
-            } else {
-                format!("  Last run  {}    /trace  details", elapsed(elapsed_time))
-            }
-        } else {
-            String::new()
-        };
-        frame.render_widget(
-            line(shorten(&hint, width as usize), MUTED),
-            row(x, composer_y - 1, width),
-        );
     }
     let composer = Rect::new(x, composer_y, width, composer_h);
     if asking {
-        approval(frame, app, composer);
+        if progress_h > 0 {
+            let progress_y =
+                (area.y as usize + app.transcript.len() + 1).min(feed_bottom as usize) as u16;
+            frame.render_widget(
+                Paragraph::new(progress),
+                Rect::new(x, progress_y, width, progress_h),
+            );
+        }
+        approval::draw(frame, app, composer);
     } else {
-        let busy = app.job.is_some();
         let border = if busy { LINE } else { MINT };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
             .style(Style::default().bg(PANEL));
-        frame.render_widget(block, composer);
-        frame.render_widget(bold("›", border), row(x + 2, composer_y + 1, 1));
-        let start = (cy + 1).saturating_sub(composer_h as usize - 2);
-        if app.editor.text.is_empty() {
-            let hint = if busy {
-                "Esc to stop"
-            } else if width < 46 {
-                "Message or /"
-            } else {
-                "Send a message, or type / for commands"
-            };
-            frame.render_widget(line(hint, MUTED), row(x + 4, composer_y + 1, width - 6));
+        if busy {
+            frame.render_widget(Paragraph::new(progress).block(block), composer);
         } else {
-            for (i, part) in lines
-                .iter()
-                .skip(start)
-                .take(composer_h as usize - 2)
-                .enumerate()
-            {
-                frame.render_widget(
-                    line(part, TEXT),
-                    row(x + 4, composer_y + 1 + i as u16, width - 6),
-                );
+            frame.render_widget(block, composer);
+            frame.render_widget(bold("›", border), row(x + 2, composer_y + 1, 1));
+            let start = (cy + 1).saturating_sub(composer_h as usize - 2);
+            if app.editor.text.is_empty() {
+                let hint = if app.menu.picking() {
+                    "Filter agents"
+                } else if app.shell.conversation.remote.task_id.is_some() {
+                    "Reply to continue"
+                } else if width < 46 {
+                    "Message or /"
+                } else {
+                    "Write a message"
+                };
+                frame.render_widget(line(hint, MUTED), row(x + 4, composer_y + 1, width - 6));
+            } else {
+                for (i, index) in (start..lines).take(composer_h as usize - 2).enumerate() {
+                    frame.render_widget(
+                        line(app.editor.row(index), TEXT),
+                        row(x + 4, composer_y + 1 + i as u16, width - 6),
+                    );
+                }
             }
-        }
-        if !busy {
             frame.set_cursor_position((
                 x + 4 + cx.min(width as usize - 6) as u16,
                 composer_y + 1 + (cy - start) as u16,
             ));
         }
     }
-    let help = if asking {
-        "Requests default to decline"
-    } else if visible > 0 && width < 55 {
-        "↑↓ select   Enter choose"
-    } else if visible > 0 {
-        "↑↓ select   Tab complete   Enter choose   Esc close"
-    } else if app.job.is_some() {
-        "Esc stop   PgUp scroll"
-    } else if width >= 70 {
-        "↵ send   Ctrl+J newline   Ctrl+G agents   / help"
-    } else if width >= 45 {
-        "↵ send   Ctrl+J newline   / help"
-    } else {
-        "↵ send   / help"
-    };
-    let label = if asking {
-        format!("{} pending", app.approvals.len())
-    } else if app.shell.session.is_some() {
-        "saved locally".to_owned()
-    } else {
-        app.shell
-            .spec
-            .model
-            .clone()
-            .unwrap_or_else(|| "in memory".into())
-    };
-    let left = help.width() as u16 + 2;
-    frame.render_widget(line(format!(" {help}"), MUTED), row(x, bottom, width));
-    if width > left + 10 {
-        frame.render_widget(
-            line(
-                format!("{} ", shorten(&label, (width - left - 1) as usize)),
-                MUTED,
-            )
-            .right_aligned(),
-            row(x + left, bottom, width - left),
-        );
-    }
+    let selected = choices.get(app.menu.selected).map(|(cmd, _)| cmd.as_str());
+    footer(frame, app, selected, row(x, bottom, width));
 }
