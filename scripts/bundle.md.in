@@ -10,17 +10,27 @@ This directory contains a native binary, a [25-second walkthrough](docs/demo.mp4
 
 Press **Y** for the local fixture. The first release passes. Enter `/demo 2.4.0` and approve again to see the regression. Declining the read also puts the release on hold. Three deterministic agents use real A2A connections and MCP stdio with fictional reports.
 
-Open `/trace` to see the handoffs. Use Ctrl+G for the agent picker, Ctrl+J for a newline, `/clear` for a fresh conversation and `/quit` to exit.
+Open `/trace` to see the handoffs. Press Enter to inspect an event and Esc to go back. Use Ctrl+J for a newline, Ctrl+P to edit the last prompt, `/help` for shortcuts and `/quit` to exit.
+
+Start `./harness` alone for offline Echo. Press Ctrl+G to filter agents, Tab to supply a model where supported, then Enter to choose. A switch keeps your draft unsent and starts a fresh conversation. `/clear` clears the conversation and detaches saved history.
 
 ## Use connected agents
 
 ```sh
 ./harness agents doctor
+./harness chat grok
+./harness chat agy
+./harness chat codex
+```
+
+To run a team review, load the example registry.
+
+```sh
 ./harness --config examples/team.toml
 ```
 
 This configuration uses your existing Grok, OpenCode and AGY CLIs. Enter `/run review How should a CLI handle a slow tool?` to run the team. Each CLI must be installed and signed in. Prompts and reports go to the selected providers and may use paid quota.
 
-Start `./harness` alone for offline echo, or `./harness --config examples/local.toml run -w compare "hello"` to exercise two local commands without accounts.
+Use `./harness --config examples/local.toml run -w compare "hello"` to exercise two local commands without accounts.
 
 Only load configuration files and run MCP servers you trust. Saved history is opt-in and stored unencrypted. This local build has not been notarized for public distribution.

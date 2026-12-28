@@ -189,6 +189,25 @@ stages=[["first","second"],["echo"]]
         registry["workflows"]["review"]["stages"][0],
         json!(["planner", "reviewer"])
     );
+    let tools = json_output(&[
+        "--config",
+        "examples/tools.toml",
+        "agents",
+        "list",
+        "--json",
+    ]);
+    assert_eq!(tools["default"], "analyst");
+    assert_eq!(
+        tools["workflows"]["compare"]["stages"],
+        json!([["analyst", "codex-analyst"]])
+    );
+    for (name, provider) in [("analyst", "grok"), ("codex-analyst", "codex")] {
+        assert_eq!(tools["agents"][name]["provider"], provider);
+        assert_eq!(
+            tools["agents"][name]["tools"],
+            json!(["canary.release_stats"])
+        );
+    }
 }
 
 #[test]

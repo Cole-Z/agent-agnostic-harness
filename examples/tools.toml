@@ -1,4 +1,5 @@
-# Run from the project root. Uses Grok, plus the demo's read-only MCP fixture.
+# Run from the project root. The fixture is local. Model calls use your signed-in CLIs.
+# Chat with analyst for Grok, codex-analyst for Codex, or /run compare for both.
 default_agent = "analyst"
 
 [mcp.canary]
@@ -14,3 +15,17 @@ If the user asks about a release, first request canary.release_stats with the re
 If the latest message is a tool result, answer in one short sentence using only that evidence.
 When data is unavailable, say so and stop. Do not use any provider-native tools.
 """
+
+[agents.codex-analyst]
+provider = "codex"
+description = "Read the same canary report after approval"
+tools = ["canary.release_stats"]
+instructions = """
+If the user asks about a release, first request canary.release_stats with the release string, for example 2.4.1.
+If the latest message is a tool result, answer in one short sentence using only that evidence.
+When data is unavailable, say so and stop. Do not use any provider-native tools.
+"""
+
+[workflows.compare]
+description = "Ask Grok and Codex independently, with a separate approval for each call"
+stages = [["analyst", "codex-analyst"]]

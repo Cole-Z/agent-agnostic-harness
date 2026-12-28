@@ -9,7 +9,7 @@ cargo test --locked
 cargo test --locked --release
 ```
 
-After Cargo caches the dependencies, add `--offline`. Tests use temporary directories, local child processes and loopback sockets. The suite covers conversation isolation, Unicode editing, terminal layout, request IDs, duplicate delivery, task continuation, streaming, cancellation, access checks, MCP negotiation, pagination, permission denial, workflow ordering and SQLite history.
+After Cargo caches the dependencies, add `--offline`. Tests use temporary directories, local child processes and loopback sockets. On Unix, temporary executables check the Grok, AGY and Codex arguments, stdin and reply handling without starting real providers. Rust tests also cover conversation isolation, Unicode editing, terminal layout, request IDs, duplicate delivery, task continuation, streaming, cancellation, access checks, MCP negotiation, pagination, permission denial, workflow ordering and SQLite history.
 
 ## Optional SDK and terminal checks
 
@@ -27,7 +27,7 @@ target/interop/bin/python tests/interop/terminal.py
 
 - `sdk.py` uses the Python SDKs to discover the Rust echo agent, exercise blocking and streaming calls, retrieve and list tasks, and run the bundled stdio tool.
 - `servers.py` points Rust at an independent A2A JSON-RPC echo server and a FastMCP addition tool.
-- `terminal.py` drives a POSIX pseudo-terminal at 88×26 and 38×14. It checks the command menu, multiline input, approval and decline, release outcomes, event history, and restoration of terminal mode after exit.
+- `terminal.py` drives a real POSIX pseudo-terminal, including resizes below the 29×10 minimum. It checks draft and history isolation, multiline paste, missing executables, session conflicts, release decisions, event navigation, workflow cancellation and terminal recovery. Two local agents request permission together to verify that a burst of `y` keys cannot grant both calls.
 
 ### A2A 0.3 compatibility
 
@@ -48,7 +48,7 @@ This checks the SDK 0.3 client against Rust, then runs both Rust message forms a
 
 The following checks use real vendor accounts and may incur charges. They are deliberately excluded from the default test suite.
 
-| Path | Observed during this build |
+| Path | Previously observed with live accounts |
 | --- | --- |
 | Grok, AGY, OpenCode and Codex | Each returned text through its installed CLI. |
 | `examples/team.toml` | Grok and OpenCode answered concurrently. AGY synthesized their outputs. Both direct and mixed-version A2A routes ran successfully. |

@@ -1,6 +1,8 @@
 # Agent-Agnostic Harness
 
-**One Rust CLI to chat with any agent, connect providers over A2A, run explicit multi-agent workflows, and gate MCP tool calls behind human approval.**
+Chat with one agent or run a team from a single Rust terminal. Connect providers over A2A and review each MCP tool call before it runs.
+
+Run `./harness` to try offline Echo. Press **Ctrl+G**, type part of an agent name and press **Enter** to select it. Your draft stays editable until you send it. [Quick start](#quick-start) · [Keyboard controls](#terminal-controls)
 
 ![The release review waiting for permission to read a fictional canary report](docs/terminal.png)
 
@@ -27,7 +29,7 @@ Most agent frameworks lock you into one vendor SDK, hide delegation inside opaqu
 
 | Audience | How it helps |
 | --- | --- |
-| **Developers juggling multiple AI CLIs** | Use Grok, Antigravity (`agy`), OpenCode, Codex, and Claude Code from one terminal UI with consistent controls, history, and `/use` switching — reusing each CLI's existing sign-in. |
+| **Developers using multiple AI CLIs** | Switch between Grok, Google Antigravity (`agy`), Codex and other installed CLIs with the same controls. Each CLI uses its existing sign-in. |
 | **Multi-agent workflow builders** | Fan out independent goals across heterogeneous models in parallel, feed labeled JSON outputs to a synthesizer stage, and inspect every handoff with `/trace`. |
 | **A2A & MCP protocol engineers** | Test interoperability across **A2A 0.3 and 1.0** (discover, send, stream SSE, continue tasks, cancel, list) and connect to **MCP stdio** servers without writing boilerplate clients. |
 | **Security-conscious operators & CI users** | Run default-deny permission checks, loopback-only bearer-protected servers, exact `--allow-tool` grants, strict payload/time bounds, and machine-readable `--json` output. |
@@ -53,11 +55,11 @@ Most agent frameworks lock you into one vendor SDK, hide delegation inside opaqu
 
 | Provider | Mode | Setup & notes |
 | --- | --- | --- |
-| `echo` | Local built-in | Returns the last input immediately; no account needed. |
 | `grok` | Vendor CLI | Existing Grok Build sign-in. Single-turn, empty built-in tool list, no subagents, no cross-session memory, web search disabled. |
-| `agy` | Vendor CLI | Existing Antigravity sign-in. Uses streaming JSON over stdin in sandbox mode with slash-command expansion disabled. |
-| `opencode` | Vendor CLI | Configured OpenCode provider. Standalone archived plan session with deny-all permissions (`provider/model` overrides). |
+| `agy` | Vendor CLI | Existing Google Antigravity sign-in. Uses streaming JSON over stdin in sandbox mode with slash-command expansion disabled. |
 | `codex` | Vendor CLI | Existing Codex sign-in. Runs `codex exec` with an ephemeral, read-only sandbox. |
+| `echo` | Local built-in | Repeats your input offline. The default without a registry. |
+| `opencode` | Vendor CLI | Configured OpenCode provider. Standalone archived plan session with deny-all permissions (`provider/model` overrides). |
 | `claude` | Vendor CLI | Existing Claude Code sign-in. Print mode with an empty tool list and session persistence disabled. |
 | `openai` | HTTP API | Supply `--model` and set `OPENAI_API_KEY` (Chat Completions). |
 | `anthropic` | HTTP API | Supply `--model` and set `ANTHROPIC_API_KEY` (Messages API, max 2,048 output tokens). |
@@ -93,11 +95,11 @@ Press **`Y`** to let the `metrics` agent read the local fictional canary report.
 ./harness agents doctor      # checks executables & env vars without sending prompts
 ./harness chat grok
 ./harness chat agy
-./harness chat opencode
 ./harness chat codex
+./harness chat opencode
 ```
 
-Run `./harness` with no arguments for an offline echo session.
+The agent picker lists configured aliases first, followed by Grok, AGY and Codex. It checks your local `PATH` without running the CLIs. Use **Tab** to supply a model where supported. Switching starts a fresh conversation and detaches saved history. **Esc** returns to your original draft and cursor.
 
 ### 3. Run a three-provider review workflow
 
@@ -166,7 +168,13 @@ cargo build --locked
 
 Enter `release_stats`, then `{"release":"2.4.1"}`, and `/quit` to exit.
 
-For model-directed calls with interactive approval, run `./harness --config examples/tools.toml` and ask `What was the p95 for release 2.4.1?`. In noninteractive/JSON runs, calls decline by default unless pre-approved with `--allow-tool AGENT:SERVER.TOOL`.
+For model-directed calls, run `./harness --config examples/tools.toml`. The `analyst` agent uses Grok. Switch to `codex-analyst` with `Ctrl+G` for Codex, or ask both in the same terminal with this command.
+
+```text
+/run compare What was the p95 for release 2.4.1?
+```
+
+Both providers receive the question and can use account quota. Each tool request needs its own approval. Check for `canary.release_stats` and `{"release":"2.4.1"}`. The local fixture reports **184 ms**. Use `/trace` to inspect the calls. See [the guide](docs/guide.md#mcp-tools-and-approvals) to connect your own MCP server.
 
 ### Scripted runs, JSON output & session replay
 
@@ -186,16 +194,18 @@ Sessions are stored in `~/.local/share/agent-agnostic-harness/history.db` (overr
 
 | Action | Control |
 | --- | --- |
-| Choose an agent or change models | `Ctrl+G`, `/agents`, or `/use AGENT [MODEL]` |
-| Browse and complete commands | `/`, Arrow keys, `Tab`, `Enter` |
-| Compose multiline input | `Ctrl+J`, `Alt+Enter`, or bracketed paste |
-| Edit the current line | `Ctrl+A`, `Ctrl+E`, `Ctrl+W`, `Ctrl+U` |
-| Recall a prompt or scroll results | `Up`/`Down`, `Page Up`/`Page Down`, mouse wheel |
-| Inspect workflows, tools, or last timeline | `/workflows`, `/tools`, `/trace` |
-| Allow a tool once or decline | `Y` to allow · `N`, `Enter`, or `Esc` to decline |
+| Choose an agent or model | `Ctrl+G`, `/agents`, or `/use AGENT [MODEL]` |
+| Browse commands and shortcuts | `/`, `↑`/`↓`, `Tab` to complete, `Enter` to choose, `/help` for the full list |
+| Send a message or add a line | `Enter` to send · `Ctrl+J`, `Alt+Enter`, or bracketed paste for multiple lines |
+| Move within a draft | `↑`/`↓` across rows · `Ctrl+←`/`→` or `Alt+B`/`F` by word · `Ctrl+A`/`E` for line boundaries |
+| Delete a word or clear the draft | `Ctrl+W` or `Ctrl+U` |
+| Recall a prompt or restore the draft | `Ctrl+P`/`N` · `↑`/`↓` also work on a single row |
+| Scroll the conversation | `PgUp`/`PgDn` or mouse wheel · `Ctrl+Home`/`End` to jump · `Esc` for latest |
+| Inspect workflows, tools, or the last run | `/workflows`, `/tools`, `/trace` · `Enter` opens an event · `Esc` goes back |
+| Review a tool call | `PgDn` or `↓` for long arguments · `Y` on the last page allows once · `N`, `Enter`, or `Esc` declines |
 | Start or resume saved history | `/session NAME` |
 | Clear local context and detach history | `/clear` |
-| Cancel an active run or exit | `Esc` during a run · `/quit` to exit |
+| Stop a run or exit | `Ctrl+C` during a run · `Esc` also stops outside approvals · `/quit` to exit |
 | Send a literal leading slash | `//example` |
 
 ---
@@ -224,7 +234,7 @@ Load a registry explicitly with `--config FILE` or `HARNESS_CONFIG`. No project 
 - [`examples/team.toml`](examples/team.toml) — parallel Grok + OpenCode review synthesized by AGY over mixed A2A 0.3/1.0.
 - [`examples/local.toml`](examples/local.toml) — offline two-command workflow (`tr` and `cat`) with no AI accounts.
 - [`examples/remote.toml`](examples/remote.toml) — remote A2A endpoint paired with local `echo`.
-- [`examples/tools.toml`](examples/tools.toml) — Grok using the bundled read-only `canary.release_stats` MCP fixture.
+- [`examples/tools.toml`](examples/tools.toml) — Grok or Codex with the read-only `canary.release_stats` fixture and an optional parallel comparison.
 
 ```toml
 default_agent = "planner"
